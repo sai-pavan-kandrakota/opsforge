@@ -3,22 +3,45 @@
 import { useState } from "react";
 import * as yaml from "js-yaml";
 
+import {
+  CorrectedYamlStatus,
+  ExplainFindingRequest,
+  ExplainFindingResult,
+  isValidExplainFindingResult,
+} from "./explainTypes";
 
-type Severity = "pass" | "warning" | "critical";
+type ExplainUiState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | {
+      status: "done";
+      result: ExplainFindingResult;
+      disclaimer: string;
+      correctedYamlStatus: CorrectedYamlStatus;
+    }
+  | { status: "error"; message: string }
+  | { status: "unavailable" };
 
-type Check = {
+
+export type Severity = "pass" | "warning" | "critical";
+
+export type Check = {
   title: string;
   severity: Severity;
   description: string;
   recommendation?: string;
 };
 
-type ResourceResult = {
+export type ResourceResult = {
   apiVersion: string;
   kind: string;
   name: string;
   namespace: string;
   checks: Check[];
+  // Re-serialized from the parsed document (not the raw pasted text), so
+  // comments are already stripped. Used as minimal AI context for one
+  // resource instead of sending the whole multi-document input.
+  rawYaml: string;
 };
 
 type K8sMetadata = {
@@ -1601,7 +1624,7 @@ function analyzeDeprecatedApi(document: K8sDocument): Check[] {
   return checks;
 }
 
-function analyzeYaml(input: string): {
+export function analyzeYaml(input: string): {
   resources: ResourceResult[];
   error?: string;
 } {
@@ -1638,6 +1661,7 @@ function analyzeYaml(input: string): {
               description: "YAML document is not a valid mapping/object.",
             },
           ],
+          rawYaml: "",
         });
         return;
       }
@@ -1801,6 +1825,7 @@ function analyzeYaml(input: string): {
         name,
         namespace,
         checks,
+        rawYaml: yaml.dump(document),
       });
     });
 
@@ -1973,6 +1998,71 @@ export default function KubernetesAnalyzer() {
   const [resources, setResources] = useState<ResourceResult[]>([]);
   const [error, setError] = useState("");
   const [analyzed, setAnalyzed] = useState(false);
+  const [explainState, setExplainState] = useState<Record<string, ExplainUiState>>({});
+
+  async function explainCheck(key: string, resource: ResourceResult, check: Check) {
+    setExplainState((prev) => ({ ...prev, [key]: { status: "loading" } }));
+
+    const requestBody: ExplainFindingRequest = {
+      resourceKind: resource.kind,
+      resourceName: resource.name,
+      resourceNamespace: resource.namespace,
+      finding: {
+        title: check.title,
+        severity: check.severity,
+        description: check.description,
+        recommendation: check.recommendation,
+      },
+      resourceYaml: resource.rawYaml,
+    };
+
+    try {
+      const response = await fetch("/api/ai/explain-kubernetes-finding", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(requestBody),
+      });
+
+      const payload = await response.json();
+
+      if (response.ok && payload && isValidExplainFindingResult(payload.result)) {
+        const correctedYamlStatus: CorrectedYamlStatus =
+          payload.correctedYamlStatus === "valid" || payload.correctedYamlStatus === "invalid"
+            ? payload.correctedYamlStatus
+            : "none";
+
+        setExplainState((prev) => ({
+          ...prev,
+          [key]: {
+            status: "done",
+            result: payload.result,
+            disclaimer: payload.disclaimer || "",
+            correctedYamlStatus,
+          },
+        }));
+        return;
+      }
+
+      if (response.status === 503) {
+        setExplainState((prev) => ({ ...prev, [key]: { status: "unavailable" } }));
+        return;
+      }
+
+      setExplainState((prev) => ({
+        ...prev,
+        [key]: {
+          status: "error",
+          message:
+            typeof payload?.message === "string" ? payload.message : "The AI explanation request failed.",
+        },
+      }));
+    } catch {
+      setExplainState((prev) => ({
+        ...prev,
+        [key]: { status: "error", message: "Could not reach the AI explanation service." },
+      }));
+    }
+  }
 
   function runAnalysis() {
     const result = analyzeYaml(input);
@@ -2175,6 +2265,113 @@ export default function KubernetesAnalyzer() {
                                                         <p className="mt-2 text-sm leading-6 text-zinc-300">{check.recommendation}</p>
                                                       </div>
                                                     )}
+
+                                                    {resource.rawYaml && (() => {
+                                                      const explainKey = `${rIdx}-${index}`;
+                                                      const state = explainState[explainKey] || { status: "idle" };
+
+                                                      return (
+                                                        <div className="mt-4 border-t border-zinc-800 pt-4">
+                                                          {state.status === "idle" && (
+                                                            <button
+                                                              onClick={() => explainCheck(explainKey, resource, check)}
+                                                              className="rounded-lg border border-teal-700/60 px-3 py-1.5 text-xs font-medium text-teal-300 hover:border-teal-500 hover:text-teal-200"
+                                                            >
+                                                              Explain with AI
+                                                            </button>
+                                                          )}
+
+                                                          {state.status === "loading" && (
+                                                            <p className="text-xs text-zinc-500">Generating explanation…</p>
+                                                          )}
+
+                                                          {state.status === "unavailable" && (
+                                                            <p className="text-xs text-zinc-500">
+                                                              AI explanations aren&apos;t available on this deployment right now.
+                                                            </p>
+                                                          )}
+
+                                                          {state.status === "error" && (
+                                                            <div>
+                                                              <p className="text-xs text-red-400">{state.message}</p>
+
+                                                              <button
+                                                                onClick={() => explainCheck(explainKey, resource, check)}
+                                                                className="mt-2 rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500 hover:text-white"
+                                                              >
+                                                                Try again
+                                                              </button>
+                                                            </div>
+                                                          )}
+
+                                                          {state.status === "done" && (
+                                                            <div className="rounded-lg border border-teal-800/50 bg-teal-950/20 p-4">
+                                                              <p className="text-xs uppercase tracking-widest text-teal-400">AI explanation</p>
+
+                                                              <p className="mt-2 text-sm leading-6 text-zinc-300">{state.result.explanation}</p>
+
+                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Why it matters</p>
+                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.whyItMatters}</p>
+
+                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Potential impact</p>
+                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.potentialImpact}</p>
+
+                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Remediation</p>
+                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.remediation}</p>
+
+                                                              {state.correctedYamlStatus === "valid" && (
+                                                                <>
+                                                                  <p className="mt-3 text-xs font-semibold text-zinc-400">Suggested YAML</p>
+                                                                  <p className="mt-1 text-xs text-zinc-500">
+                                                                    Parses as valid YAML. That is not a safety or correctness
+                                                                    guarantee — review it before applying anything.
+                                                                  </p>
+                                                                  <pre className="mt-1 overflow-x-auto rounded-md bg-zinc-950 p-3 text-xs text-zinc-300">
+                                                                    {state.result.correctedYaml}
+                                                                  </pre>
+                                                                </>
+                                                              )}
+
+                                                              {state.correctedYamlStatus === "invalid" && (
+                                                                <div className="mt-3 rounded-md border border-amber-700/50 bg-amber-950/20 p-3">
+                                                                  <p className="text-xs font-semibold text-amber-400">YAML suggestion not shown</p>
+                                                                  <p className="mt-1 text-xs text-amber-200/80">
+                                                                    The AI proposed a YAML change, but it did not parse as valid
+                                                                    YAML, so it isn&apos;t displayed here. Use the remediation
+                                                                    notes above and edit the manifest manually.
+                                                                  </p>
+                                                                </div>
+                                                              )}
+
+                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Risks</p>
+                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.risks}</p>
+
+                                                              {state.result.assumptions.length > 0 && (
+                                                                <>
+                                                                  <p className="mt-3 text-xs font-semibold text-zinc-400">Assumptions</p>
+                                                                  <ul className="mt-1 list-disc pl-5 text-sm leading-6 text-zinc-300">
+                                                                    {state.result.assumptions.map((assumption, assumptionIdx) => (
+                                                                      <li key={assumptionIdx}>{assumption}</li>
+                                                                    ))}
+                                                                  </ul>
+                                                                </>
+                                                              )}
+
+                                                              <p className="mt-4 text-xs italic text-zinc-500">{state.disclaimer}</p>
+
+                                                              <button
+                                                                onClick={() =>
+                                                                  setExplainState((prev) => ({ ...prev, [explainKey]: { status: "idle" } }))
+                                                                }
+                                                                className="mt-3 text-xs text-zinc-500 hover:text-zinc-300"
+                                                              >
+                                                                Collapse
+                                                              </button>
+                                                            </div>
+                                                          )}
+                                                        </div>
+                                                      );
+                                                    })()}
                                                   </div>
                                                 ))}
                                               </div>

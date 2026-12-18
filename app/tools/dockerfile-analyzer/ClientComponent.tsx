@@ -2,6 +2,25 @@
 
 import { useMemo, useState } from "react";
 
+import AiExplainPanel, { ExplainUiState } from "@/app/components/AiExplainPanel";
+import { isValidExplainFindingResult, toCanonicalSeverity } from "@/app/lib/ai/explainShared";
+import { ExplainFindingRequest } from "./explainTypes";
+
+// Cheap, non-cryptographic hash (djb2) used only to build a React key.
+// Its one job: change whenever dockerfileText changes, so that a card
+// whose AI explanation was generated against an OLDER Dockerfile is
+// forced to remount (and so reset its own local explain state) rather
+// than silently surviving into a render for a finding computed from
+// different input - e.g. after clicking "Load example" without first
+// editing the textarea, which would otherwise never unmount the list.
+export function hashDockerfileText(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash * 33) ^ text.charCodeAt(i);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 type Severity = "PASS" | "WARNING" | "CRITICAL";
 type Category = "Security" | "Reliability" | "Build Efficiency" | "Governance";
 
@@ -722,7 +741,11 @@ export default function DockerfileAnalyzerPage() {
                 </div>
               ) : analysisError ? null : (
                 findings.map((finding, index) => (
-                  <FindingCard key={`${finding.title}-${index}`} finding={finding} />
+                  <FindingCard
+                    key={`${hashDockerfileText(dockerfile)}-${finding.title}-${index}`}
+                    finding={finding}
+                    dockerfileText={dockerfile}
+                  />
                 ))
               )}
             </div>
@@ -791,7 +814,73 @@ function SummaryCard({
   );
 }
 
-function FindingCard({ finding }: { finding: Finding }) {
+function FindingCard({
+  finding,
+  dockerfileText,
+}: {
+  finding: Finding;
+  dockerfileText: string;
+}) {
+  const [explainState, setExplainState] = useState<ExplainUiState>({ status: "idle" });
+
+  async function explainFinding() {
+    setExplainState({ status: "loading" });
+
+    const canonicalSeverity = toCanonicalSeverity(finding.severity);
+    if (!canonicalSeverity) {
+      setExplainState({ status: "error", message: "Unrecognized finding severity." });
+      return;
+    }
+
+    const requestBody: ExplainFindingRequest = {
+      finding: {
+        title: finding.title,
+        severity: canonicalSeverity,
+        description: finding.description,
+        recommendation: finding.recommendation,
+      },
+      dockerfileText,
+    };
+
+    try {
+      const response = await fetch("/api/ai/explain-dockerfile-finding", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(requestBody),
+      });
+
+      const payload = await response.json();
+
+      if (response.ok && payload && isValidExplainFindingResult(payload.result)) {
+        const correctedYamlStatus =
+          payload.correctedYamlStatus === "valid" || payload.correctedYamlStatus === "invalid"
+            ? payload.correctedYamlStatus
+            : "none";
+
+        setExplainState({
+          status: "done",
+          result: payload.result,
+          disclaimer: payload.disclaimer || "",
+          correctedYamlStatus,
+        });
+        return;
+      }
+
+      if (response.status === 503) {
+        setExplainState({ status: "unavailable" });
+        return;
+      }
+
+      setExplainState({
+        status: "error",
+        message:
+          typeof payload?.message === "string" ? payload.message : "The AI explanation request failed.",
+      });
+    } catch {
+      setExplainState({ status: "error", message: "Could not reach the AI explanation service." });
+    }
+  }
+
   const badgeClass =
     finding.severity === "PASS"
       ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-400"
@@ -836,6 +925,14 @@ function FindingCard({ finding }: { finding: Finding }) {
           <p className="mt-2 text-sm leading-6 text-zinc-300">{finding.recommendation}</p>
         </div>
       )}
+
+      <AiExplainPanel
+        state={explainState}
+        snippetLabel="Suggested Dockerfile snippet"
+        onExplain={explainFinding}
+        onRetry={explainFinding}
+        onCollapse={() => setExplainState({ status: "idle" })}
+      />
     </div>
   );
 }

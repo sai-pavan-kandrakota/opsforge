@@ -6,21 +6,9 @@ import * as yaml from "js-yaml";
 import {
   CorrectedYamlStatus,
   ExplainFindingRequest,
-  ExplainFindingResult,
   isValidExplainFindingResult,
 } from "./explainTypes";
-
-type ExplainUiState =
-  | { status: "idle" }
-  | { status: "loading" }
-  | {
-      status: "done";
-      result: ExplainFindingResult;
-      disclaimer: string;
-      correctedYamlStatus: CorrectedYamlStatus;
-    }
-  | { status: "error"; message: string }
-  | { status: "unavailable" };
+import AiExplainPanel, { ExplainUiState } from "@/app/components/AiExplainPanel";
 
 
 export type Severity = "pass" | "warning" | "critical";
@@ -1624,6 +1612,16 @@ function analyzeDeprecatedApi(document: K8sDocument): Check[] {
   return checks;
 }
 
+// A key derived from the finding's own content rather than its position
+// alone, so a differently-worded finding that happens to land at the
+// same resource/check index as a previously-explained one can never be
+// mistaken for it in the explainState map. Exported so this property
+// (same input -> same key, different input -> a different key) can be
+// tested directly without rendering the component.
+export function explainKeyFor(resource: ResourceResult, check: Check, index: number): string {
+  return `${resource.kind}::${resource.name}::${resource.namespace}::${check.title}::${check.description}::${index}`;
+}
+
 export function analyzeYaml(input: string): {
   resources: ResourceResult[];
   error?: string;
@@ -2070,6 +2068,11 @@ export default function KubernetesAnalyzer() {
     setResources(result.resources);
     setError(result.error || "");
     setAnalyzed(true);
+    // Every AI explanation on screen was generated from the PREVIOUS
+    // analysis's findings. A new analysis can place a different finding
+    // at the same resource/check position, so any previous explanation
+    // must never be allowed to keep rendering as if it still applied.
+    setExplainState({});
   }
 
   function loadExample() {
@@ -2077,6 +2080,7 @@ export default function KubernetesAnalyzer() {
     setResources([]);
     setError("");
     setAnalyzed(false);
+    setExplainState({});
   }
 
   function clearAll() {
@@ -2084,6 +2088,7 @@ export default function KubernetesAnalyzer() {
     setResources([]);
     setError("");
     setAnalyzed(false);
+    setExplainState({});
   }
 
   // Flatten checks for summary counts
@@ -2267,109 +2272,19 @@ export default function KubernetesAnalyzer() {
                                                     )}
 
                                                     {resource.rawYaml && (() => {
-                                                      const explainKey = `${rIdx}-${index}`;
+                                                      const explainKey = explainKeyFor(resource, check, index);
                                                       const state = explainState[explainKey] || { status: "idle" };
 
                                                       return (
-                                                        <div className="mt-4 border-t border-zinc-800 pt-4">
-                                                          {state.status === "idle" && (
-                                                            <button
-                                                              onClick={() => explainCheck(explainKey, resource, check)}
-                                                              className="rounded-lg border border-teal-700/60 px-3 py-1.5 text-xs font-medium text-teal-300 hover:border-teal-500 hover:text-teal-200"
-                                                            >
-                                                              Explain with AI
-                                                            </button>
-                                                          )}
-
-                                                          {state.status === "loading" && (
-                                                            <p className="text-xs text-zinc-500">Generating explanation…</p>
-                                                          )}
-
-                                                          {state.status === "unavailable" && (
-                                                            <p className="text-xs text-zinc-500">
-                                                              AI explanations aren&apos;t available on this deployment right now.
-                                                            </p>
-                                                          )}
-
-                                                          {state.status === "error" && (
-                                                            <div>
-                                                              <p className="text-xs text-red-400">{state.message}</p>
-
-                                                              <button
-                                                                onClick={() => explainCheck(explainKey, resource, check)}
-                                                                className="mt-2 rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500 hover:text-white"
-                                                              >
-                                                                Try again
-                                                              </button>
-                                                            </div>
-                                                          )}
-
-                                                          {state.status === "done" && (
-                                                            <div className="rounded-lg border border-teal-800/50 bg-teal-950/20 p-4">
-                                                              <p className="text-xs uppercase tracking-widest text-teal-400">AI explanation</p>
-
-                                                              <p className="mt-2 text-sm leading-6 text-zinc-300">{state.result.explanation}</p>
-
-                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Why it matters</p>
-                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.whyItMatters}</p>
-
-                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Potential impact</p>
-                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.potentialImpact}</p>
-
-                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Remediation</p>
-                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.remediation}</p>
-
-                                                              {state.correctedYamlStatus === "valid" && (
-                                                                <>
-                                                                  <p className="mt-3 text-xs font-semibold text-zinc-400">Suggested YAML</p>
-                                                                  <p className="mt-1 text-xs text-zinc-500">
-                                                                    Parses as valid YAML. That is not a safety or correctness
-                                                                    guarantee — review it before applying anything.
-                                                                  </p>
-                                                                  <pre className="mt-1 overflow-x-auto rounded-md bg-zinc-950 p-3 text-xs text-zinc-300">
-                                                                    {state.result.correctedYaml}
-                                                                  </pre>
-                                                                </>
-                                                              )}
-
-                                                              {state.correctedYamlStatus === "invalid" && (
-                                                                <div className="mt-3 rounded-md border border-amber-700/50 bg-amber-950/20 p-3">
-                                                                  <p className="text-xs font-semibold text-amber-400">YAML suggestion not shown</p>
-                                                                  <p className="mt-1 text-xs text-amber-200/80">
-                                                                    The AI proposed a YAML change, but it did not parse as valid
-                                                                    YAML, so it isn&apos;t displayed here. Use the remediation
-                                                                    notes above and edit the manifest manually.
-                                                                  </p>
-                                                                </div>
-                                                              )}
-
-                                                              <p className="mt-3 text-xs font-semibold text-zinc-400">Risks</p>
-                                                              <p className="mt-1 text-sm leading-6 text-zinc-300">{state.result.risks}</p>
-
-                                                              {state.result.assumptions.length > 0 && (
-                                                                <>
-                                                                  <p className="mt-3 text-xs font-semibold text-zinc-400">Assumptions</p>
-                                                                  <ul className="mt-1 list-disc pl-5 text-sm leading-6 text-zinc-300">
-                                                                    {state.result.assumptions.map((assumption, assumptionIdx) => (
-                                                                      <li key={assumptionIdx}>{assumption}</li>
-                                                                    ))}
-                                                                  </ul>
-                                                                </>
-                                                              )}
-
-                                                              <p className="mt-4 text-xs italic text-zinc-500">{state.disclaimer}</p>
-
-                                                              <button
-                                                                onClick={() =>
-                                                                  setExplainState((prev) => ({ ...prev, [explainKey]: { status: "idle" } }))
-                                                                }
-                                                                className="mt-3 text-xs text-zinc-500 hover:text-zinc-300"
-                                                              >
-                                                                Collapse
-                                                              </button>
-                                                            </div>
-                                                          )}
-                                                        </div>
+                                                        <AiExplainPanel
+                                                          state={state}
+                                                          snippetLabel="Suggested YAML"
+                                                          onExplain={() => explainCheck(explainKey, resource, check)}
+                                                          onRetry={() => explainCheck(explainKey, resource, check)}
+                                                          onCollapse={() =>
+                                                            setExplainState((prev) => ({ ...prev, [explainKey]: { status: "idle" } }))
+                                                          }
+                                                        />
                                                       );
                                                     })()}
                                                   </div>

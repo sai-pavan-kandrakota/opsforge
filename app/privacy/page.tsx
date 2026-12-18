@@ -49,18 +49,31 @@ export default function PrivacyPage() {
         <section className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6">
           <h2 className="text-lg font-semibold text-white">AI-assisted explanations (opt-in)</h2>
           <p className="mt-3 text-zinc-400">
-            The Kubernetes Manifest Analyzer includes an optional &quot;Explain with AI&quot; action on
-            individual findings. This action only runs when you click it. When you do, the specific
-            finding you clicked and that one resource&apos;s own YAML (not your full pasted input) are
-            sent to a third-party AI model provider to generate an explanation and suggested fix. No
-            other OpsForge tool sends pasted content anywhere, and the deterministic analysis itself
-            still runs entirely in your browser.
+            The Kubernetes Manifest Analyzer and the Dockerfile Analyzer each include an optional
+            &quot;Explain with AI&quot; action on individual findings. This action only runs when you
+            click it. When you do, the specific finding you clicked plus a minimal amount of
+            surrounding context is sent to a third-party AI model provider to generate an
+            explanation and suggested fix: for the Kubernetes Analyzer, that is the one resource
+            the finding belongs to (not your full pasted input); for the Dockerfile Analyzer, that
+            is the Dockerfile you pasted. Other OpsForge tools do not have this feature yet and do
+            not send pasted content anywhere, and the deterministic analysis itself always runs
+            entirely in your browser, whether or not you ever use this AI feature.
           </p>
           <p className="mt-3 text-zinc-400">
-            Content sent for this feature is not knowingly used to train the AI provider&apos;s models
-            and is not logged by OpsForge beyond request metadata (timing and success/failure); refer
-            to the provider&apos;s own terms for how they handle API requests. Do not use this feature on
-            configuration containing secrets or credentials.
+            This feature calls Anthropic&apos;s commercial API. Per Anthropic&apos;s own published policy at
+            the time of writing, data sent through that commercial API is not used to train its
+            models by default, unless an organization has separately opted into a program such as
+            Anthropic&apos;s Development Partner Program (OpsForge has not). That is Anthropic&apos;s policy,
+            not an OpsForge guarantee, and policies can change &mdash; refer to{" "}
+            <a
+              href="https://privacy.claude.com/en/articles/7996885-how-do-you-use-personal-data-in-model-training"
+              className="underline hover:text-zinc-300"
+            >
+              Anthropic&apos;s current data-training policy
+            </a>{" "}
+            for the authoritative, up-to-date statement. OpsForge itself does not log content sent
+            for this feature beyond request metadata (timing and success/failure). Do not use this
+            feature on configuration containing secrets or credentials.
           </p>
         </section>
 

@@ -49,15 +49,16 @@ export default function PrivacyPage() {
         <section className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6">
           <h2 className="text-lg font-semibold text-white">AI-assisted explanations (opt-in)</h2>
           <p className="mt-3 text-zinc-400">
-            The Kubernetes Manifest Analyzer and the Dockerfile Analyzer each include an optional
-            &quot;Explain with AI&quot; action on individual findings. This action only runs when you
-            click it. When you do, the specific finding you clicked plus a minimal amount of
-            surrounding context is sent to a third-party AI model provider to generate an
-            explanation and suggested fix: for the Kubernetes Analyzer, that is the one resource
-            the finding belongs to (not your full pasted input); for the Dockerfile Analyzer, that
-            is the Dockerfile you pasted. Other OpsForge tools do not have this feature yet and do
-            not send pasted content anywhere, and the deterministic analysis itself always runs
-            entirely in your browser, whether or not you ever use this AI feature.
+            The Kubernetes Manifest Analyzer, the Dockerfile Analyzer, and the Terraform Analyzer
+            each include an optional &quot;Explain with AI&quot; action on individual findings.
+            This action only runs when you click it. When you do, the specific finding you clicked
+            plus a minimal amount of surrounding context is sent to a third-party AI model provider
+            to generate an explanation and suggested fix: for the Kubernetes Analyzer, that is the
+            one resource the finding belongs to (not your full pasted input); for the Dockerfile
+            Analyzer, that is the Dockerfile you pasted; for the Terraform Analyzer, that is the
+            Terraform configuration you pasted. Other OpsForge tools do not have this feature yet
+            and do not send pasted content anywhere, and the deterministic analysis itself always
+            runs entirely in your browser, whether or not you ever use this AI feature.
           </p>
           <p className="mt-3 text-zinc-400">
             This feature calls Anthropic&apos;s commercial API. Per Anthropic&apos;s own published policy at

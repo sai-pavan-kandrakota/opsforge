@@ -4,22 +4,15 @@ import { useMemo, useState } from "react";
 
 import AiExplainPanel, { ExplainUiState } from "@/app/components/AiExplainPanel";
 import { isValidExplainFindingResult, toCanonicalSeverity } from "@/app/lib/ai/explainShared";
+import { hashContentForKey } from "@/app/lib/ai/contentHashKey";
 import { ExplainFindingRequest } from "./explainTypes";
 
-// Cheap, non-cryptographic hash (djb2) used only to build a React key.
-// Its one job: change whenever dockerfileText changes, so that a card
-// whose AI explanation was generated against an OLDER Dockerfile is
-// forced to remount (and so reset its own local explain state) rather
-// than silently surviving into a render for a finding computed from
-// different input - e.g. after clicking "Load example" without first
-// editing the textarea, which would otherwise never unmount the list.
-export function hashDockerfileText(text: string): string {
-  let hash = 5381;
-  for (let i = 0; i < text.length; i += 1) {
-    hash = (hash * 33) ^ text.charCodeAt(i);
-  }
-  return (hash >>> 0).toString(36);
-}
+// Thin re-export under this file's original name, kept for zero-risk
+// backward compatibility (this file's own call site below, and
+// hashDockerfileText.test.ts, both still reference it by this name). The
+// real implementation now lives in app/lib/ai/contentHashKey.ts, shared
+// with the Terraform Analyzer rather than duplicated a second time.
+export const hashDockerfileText = hashContentForKey;
 
 type Severity = "PASS" | "WARNING" | "CRITICAL";
 type Category = "Security" | "Reliability" | "Build Efficiency" | "Governance";

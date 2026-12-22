@@ -237,6 +237,271 @@ resource "aws_iam_policy" "p" {
   });
 });
 
+describe("public ingress detection across security group rule styles", () => {
+  const PER_GROUP_CRITICAL = "Public SSH, RDP, or database access detected";
+  const PER_GROUP_WARNING = "Public application exposure detected";
+  const PER_GROUP_PASS = "No public firewall exposure detected";
+  const WHOLE_FILE = "Public network exposure detected";
+  const WHOLE_FILE_PASS = "Public ingress not obviously exposed";
+  const PUBLIC_TITLES = [PER_GROUP_CRITICAL, PER_GROUP_WARNING, WHOLE_FILE];
+
+  const securityGroup = `
+resource "aws_security_group" "app" {
+  name   = "app"
+  vpc_id = "vpc-123"
+}
+`;
+
+  function standaloneRule(type: "ingress" | "egress", body: string, withGroup = true): string {
+    return `${withGroup ? securityGroup : ""}
+resource "aws_vpc_security_group_${type}_rule" "rule" {
+  security_group_id = aws_security_group.app.id
+${body}
+}
+`;
+  }
+
+  function severityOf(terraformText: string, title: string) {
+    return analyzeTerraform(terraformText).find((finding) => finding.title === title)?.severity;
+  }
+
+  function titles(terraformText: string): string[] {
+    return analyzeTerraform(terraformText).map((finding) => finding.title);
+  }
+
+  describe("aws_vpc_security_group_ingress_rule", () => {
+    it("reports public IPv4 SSH as CRITICAL", () => {
+      const terraformText = standaloneRule(
+        "ingress",
+        `  cidr_ipv4   = "0.0.0.0/0"\n  from_port   = 22\n  to_port     = 22\n  ip_protocol = "tcp"`,
+      );
+
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it("reports public IPv6 SSH as CRITICAL", () => {
+      const terraformText = standaloneRule(
+        "ingress",
+        `  cidr_ipv6   = "::/0"\n  from_port   = 22\n  to_port     = 22\n  ip_protocol = "tcp"`,
+      );
+
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it('reports all protocols (ip_protocol = "-1", no ports) open to the internet as CRITICAL', () => {
+      const terraformText = standaloneRule("ingress", `  cidr_ipv4   = "0.0.0.0/0"\n  ip_protocol = "-1"`);
+
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it("reports all protocols written as an unquoted number (ip_protocol = -1) as CRITICAL", () => {
+      const terraformText = standaloneRule("ingress", `  cidr_ipv4   = "0.0.0.0/0"\n  ip_protocol = -1`);
+
+      expect(terraformText).toContain("ip_protocol = -1\n");
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it("does not count cidr_ipv4 = \"0.0.0.0/0\" in a resource that is not a security group rule", () => {
+      const terraformText = `
+resource "aws_ec2_client_vpn_authorization_rule" "all" {
+  client_vpn_endpoint_id = "cvpn-endpoint-0123456789abcdef0"
+  cidr_ipv4              = "0.0.0.0/0"
+  authorize_all_groups   = true
+}
+`;
+      const found = titles(terraformText);
+
+      for (const title of PUBLIC_TITLES) expect(found).not.toContain(title);
+      expect(severityOf(terraformText, WHOLE_FILE_PASS)).toBe("PASS");
+    });
+
+    it("ignores a fully commented-out aws_vpc_security_group_ingress_rule", () => {
+      const terraformText = `${securityGroup}
+# resource "aws_vpc_security_group_ingress_rule" "ssh" {
+#   security_group_id = aws_security_group.app.id
+#   cidr_ipv4         = "0.0.0.0/0"
+#   from_port         = 22
+#   to_port           = 22
+#   ip_protocol       = "tcp"
+# }
+
+/*
+resource "aws_vpc_security_group_ingress_rule" "all" {
+  security_group_id = aws_security_group.app.id
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "-1"
+}
+*/
+`;
+      const found = titles(terraformText);
+
+      for (const title of PUBLIC_TITLES) expect(found).not.toContain(title);
+      expect(severityOf(terraformText, PER_GROUP_PASS)).toBe("PASS");
+      expect(severityOf(terraformText, WHOLE_FILE_PASS)).toBe("PASS");
+    });
+
+    it("reports a public TCP 0-65535 range as CRITICAL", () => {
+      const terraformText = standaloneRule(
+        "ingress",
+        `  cidr_ipv4   = "0.0.0.0/0"\n  from_port   = 0\n  to_port     = 65535\n  ip_protocol = "tcp"`,
+      );
+
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it("reports public port 443 as WARNING", () => {
+      const terraformText = standaloneRule(
+        "ingress",
+        `  cidr_ipv4   = "0.0.0.0/0"\n  from_port   = 443\n  to_port     = 443\n  ip_protocol = "tcp"`,
+      );
+
+      expect(severityOf(terraformText, PER_GROUP_WARNING)).toBe("WARNING");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("WARNING");
+      expect(titles(terraformText)).not.toContain(PER_GROUP_CRITICAL);
+    });
+
+    it("does not treat a restricted CIDR, a referenced security group or a prefix list as public", () => {
+      for (const source of [
+        `  cidr_ipv4 = "10.0.0.0/8"`,
+        `  referenced_security_group_id = "sg-0123456789abcdef0"`,
+        `  prefix_list_id = "pl-0123456789abcdef0"`,
+      ]) {
+        const terraformText = standaloneRule(
+          "ingress",
+          `${source}\n  from_port   = 22\n  to_port     = 22\n  ip_protocol = "tcp"`,
+        );
+        const found = titles(terraformText);
+
+        for (const title of PUBLIC_TITLES) expect(found, source).not.toContain(title);
+        expect(severityOf(terraformText, PER_GROUP_PASS), source).toBe("PASS");
+        expect(severityOf(terraformText, WHOLE_FILE_PASS), source).toBe("PASS");
+      }
+    });
+
+    it("is detected when the file has no aws_security_group resource", () => {
+      const terraformText = standaloneRule(
+        "ingress",
+        `  cidr_ipv4   = "0.0.0.0/0"\n  from_port   = 3389\n  to_port     = 3389\n  ip_protocol = "tcp"`,
+        false,
+      );
+
+      expect(terraformText).not.toContain('resource "aws_security_group" ');
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it("produces no contradictory PASS findings when public ingress is detected", () => {
+      const terraformText = standaloneRule(
+        "ingress",
+        `  cidr_ipv4   = "0.0.0.0/0"\n  from_port   = 22\n  to_port     = 22\n  ip_protocol = "tcp"`,
+      );
+      const found = titles(terraformText);
+
+      expect(found).not.toContain(PER_GROUP_PASS);
+      expect(found).not.toContain(WHOLE_FILE_PASS);
+    });
+  });
+
+  describe("aws_vpc_security_group_egress_rule", () => {
+    it("is not reported as ingress exposure, by either check", () => {
+      const terraformText = standaloneRule("egress", `  cidr_ipv4   = "0.0.0.0/0"\n  ip_protocol = "-1"`);
+      const found = titles(terraformText);
+
+      for (const title of PUBLIC_TITLES) expect(found).not.toContain(title);
+      expect(severityOf(terraformText, WHOLE_FILE_PASS)).toBe("PASS");
+      expect(severityOf(terraformText, PER_GROUP_PASS)).toBe("PASS");
+    });
+
+    it("does not hide a public standalone ingress rule in the same file", () => {
+      const terraformText =
+        standaloneRule("egress", `  cidr_ipv4   = "0.0.0.0/0"\n  ip_protocol = "-1"`) +
+        standaloneRule(
+          "ingress",
+          `  cidr_ipv4   = "0.0.0.0/0"\n  from_port   = 22\n  to_port     = 22\n  ip_protocol = "tcp"`,
+          false,
+        ).replace('"rule"', '"ssh"');
+
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+  });
+
+  describe("existing rule styles keep their behavior", () => {
+    const inlineIngress = (body: string) => `
+resource "aws_security_group" "legacy" {
+  ingress {
+${body}
+  }
+}
+`;
+
+    it("inline public SSH stays CRITICAL in both checks", () => {
+      const terraformText = inlineIngress(
+        `    from_port   = 22\n    to_port     = 22\n    protocol    = "tcp"\n    cidr_blocks = ["0.0.0.0/0"]`,
+      );
+
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it("inline public 443 stays WARNING in both checks", () => {
+      const terraformText = inlineIngress(
+        `    from_port   = 443\n    to_port     = 443\n    protocol    = "tcp"\n    cidr_blocks = ["0.0.0.0/0"]`,
+      );
+
+      expect(severityOf(terraformText, PER_GROUP_WARNING)).toBe("WARNING");
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("WARNING");
+    });
+
+    it("inline restricted ingress stays PASS in both checks", () => {
+      const terraformText = inlineIngress(
+        `    from_port   = 22\n    to_port     = 22\n    protocol    = "tcp"\n    cidr_blocks = ["10.0.0.0/8"]`,
+      );
+
+      expect(severityOf(terraformText, PER_GROUP_PASS)).toBe("PASS");
+      expect(severityOf(terraformText, WHOLE_FILE_PASS)).toBe("PASS");
+    });
+
+    it("aws_security_group_rule public SSH stays CRITICAL in the whole-file check only", () => {
+      const terraformText = `
+resource "aws_security_group_rule" "ssh" {
+  type              = "ingress"
+  from_port         = 22
+  to_port           = 22
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = "sg-1"
+}
+`;
+      const found = titles(terraformText);
+
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+      expect(found).not.toContain(PER_GROUP_CRITICAL);
+      expect(found).not.toContain(PER_GROUP_PASS);
+    });
+
+    it("aws_security_group_rule public egress keeps its existing WARNING", () => {
+      const terraformText = `
+resource "aws_security_group_rule" "out" {
+  type              = "egress"
+  from_port         = 0
+  to_port           = 0
+  protocol          = "-1"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = "sg-1"
+}
+`;
+
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("WARNING");
+    });
+  });
+});
+
 describe("the bundled Terraform example and the AI redaction guard", () => {
   it("no longer trips the credential redaction guard - a first-time user clicking Explain with AI on the unmodified example should get an explanation, not a rejection", () => {
     expect(scanForSecrets(exampleTerraform).status).toBe("clean");

@@ -482,15 +482,70 @@ function hasCriticalPortExposure(blockText: string): boolean {
   );
 }
 
+// The standalone ingress resource of AWS provider v5+. Unlike inline
+// `ingress {}` blocks it takes a single CIDR per rule (`cidr_ipv4` /
+// `cidr_ipv6`) instead of a `cidr_blocks` list; a rule that references a
+// security group or a prefix list has neither, so it is never public here.
+const STANDALONE_INGRESS_RULE = "aws_vpc_security_group_ingress_rule";
+const STANDALONE_EGRESS_RULE = "aws_vpc_security_group_egress_rule";
+
+function isPublicStandaloneIngressRule(ruleBlock: string): boolean {
+  return /cidr_ipv4\s*=\s*"0\.0\.0\.0\/0"/i.test(ruleBlock) || /cidr_ipv6\s*=\s*"::\/0"/i.test(ruleBlock);
+}
+
+// `ip_protocol = "-1"` means every protocol, and the provider requires the
+// port attributes to be left out in that case, so it covers every critical
+// port even though hasCriticalPortExposure finds no ports to check.
+function isAllProtocolStandaloneRule(ruleBlock: string): boolean {
+  return /ip_protocol\s*=\s*(?:"-1"|-1(?![0-9.]))/i.test(ruleBlock);
+}
+
+function hasStandaloneCriticalPortExposure(ruleBlock: string): boolean {
+  return isAllProtocolStandaloneRule(ruleBlock) || hasCriticalPortExposure(ruleBlock);
+}
+
+// The resource type of the `resource "<type>" "<name>" {` header whose `{`
+// is at `openIndex`, or null if that brace does not open a resource. Matches
+// the full type name (the look-back is bounded only to keep repeated calls
+// cheap; 512 characters is far longer than any resource header).
+function getResourceTypeAt(terraformText: string, openIndex: number): string | null {
+  const header = terraformText
+    .slice(Math.max(0, openIndex - 512), openIndex)
+    .match(/resource\s+"([^"]+)"\s+"[^"]+"\s*$/i);
+  return header ? header[1] : null;
+}
+
 function analyzeSecurityGroups(terraformText: string): Finding[] {
   const findings: Finding[] = [];
   const sgBlocks = getResourceBlocks(terraformText, "aws_security_group");
+  const standaloneIngressBlocks = getResourceBlocks(terraformText, STANDALONE_INGRESS_RULE);
 
-  if (sgBlocks.length === 0) {
+  if (sgBlocks.length === 0 && standaloneIngressBlocks.length === 0) {
     return findings;
   }
 
   const publicExposureIssues: { text: string; isCritical: boolean }[] = [];
+
+  for (const ruleBlock of standaloneIngressBlocks) {
+    if (!isPublicStandaloneIngressRule(ruleBlock)) {
+      continue;
+    }
+
+    const fromMatch = ruleBlock.match(/from_port\s*=\s*(\d+)/i);
+    const toMatch = ruleBlock.match(/to_port\s*=\s*(\d+)/i);
+    const rangeLabel = isAllProtocolStandaloneRule(ruleBlock)
+      ? "all protocols and ports"
+      : fromMatch && toMatch
+      ? `${fromMatch[1]}-${toMatch[1]}`
+      : fromMatch
+      ? fromMatch[1]
+      : "unknown range";
+
+    publicExposureIssues.push({
+      text: `Public ingress on ${rangeLabel} is open to 0.0.0.0/0 or ::/0.`,
+      isCritical: hasStandaloneCriticalPortExposure(ruleBlock),
+    });
+  }
 
   for (const block of sgBlocks) {
     const ingressBlocks = getIngressBlocks(block);
@@ -530,7 +585,7 @@ function analyzeSecurityGroups(terraformText: string): Finding[] {
       severity: "PASS",
       category: "Networking",
       description:
-        "No public 0.0.0.0/0 or ::/0 ingress rules were detected in supplied aws_security_group blocks.",
+        "No public 0.0.0.0/0 or ::/0 ingress rules were detected in supplied aws_security_group blocks or aws_vpc_security_group_ingress_rule resources.",
     });
     return findings;
   }
@@ -1731,8 +1786,22 @@ export function analyzeTerraform(terraformText: string): Finding[] {
   }
 
   const publicExposurePattern =
-    /(?:cidr_blocks\s*=\s*\[[^\]]*"0\.0\.0\.0\/0"[^\]]*\]|ipv6_cidr_blocks\s*=\s*\[[^\]]*"::\/0"[^\]]*\]|(?:from_port|to_port).*0\.0\.0\.0\/0)/gim;
-  const publicExposureMatches = Array.from(terraformText.matchAll(publicExposurePattern));
+    /(?:cidr_blocks\s*=\s*\[[^\]]*"0\.0\.0\.0\/0"[^\]]*\]|ipv6_cidr_blocks\s*=\s*\[[^\]]*"::\/0"[^\]]*\]|(?:from_port|to_port).*0\.0\.0\.0\/0|cidr_ipv4\s*=\s*"0\.0\.0\.0\/0"|cidr_ipv6\s*=\s*"::\/0")/gim;
+  // The single-CIDR `cidr_ipv4` / `cidr_ipv6` forms only count inside the
+  // standalone ingress resource, and nothing inside the standalone egress
+  // resource counts: both are told apart by their full resource type name.
+  const publicExposureMatches = Array.from(terraformText.matchAll(publicExposurePattern)).filter((match) => {
+    const enclosing = findEnclosingBlockAt(terraformText, match.index ?? 0);
+    const resourceType = enclosing ? getResourceTypeAt(terraformText, enclosing.openIndex) : null;
+
+    if (resourceType === STANDALONE_EGRESS_RULE) {
+      return false;
+    }
+    if (/^cidr_ipv[46]/i.test(match[0])) {
+      return resourceType === STANDALONE_INGRESS_RULE;
+    }
+    return true;
+  });
   // Severity is derived from each match's own enclosing block (e.g. the
   // aws_security_group_rule or ingress block it actually appeared in), via
   // the same hasCriticalPortExposure check analyzeSecurityGroups uses —
@@ -1746,6 +1815,9 @@ export function analyzeTerraform(terraformText: string): Finding[] {
     }
     if (isEgressContext(terraformText, enclosing.openIndex, enclosing.block)) {
       return false;
+    }
+    if (getResourceTypeAt(terraformText, enclosing.openIndex) === STANDALONE_INGRESS_RULE) {
+      return hasStandaloneCriticalPortExposure(enclosing.block);
     }
     return hasCriticalPortExposure(enclosing.block);
   });

@@ -111,8 +111,23 @@ export default function PrivacyPage() {
           <ul className="mt-3 list-disc pl-5 text-zinc-400">
             <li>Standard web server logs (IP addresses, user-agent, request timestamps).</li>
             <li>Performance metrics or error reports if enabled in the future.</li>
-            <li>Aggregated, non-identifying usage statistics if analytics are enabled in the future.</li>
+            <li>Page-view statistics, through Vercel Web Analytics (see below).</li>
           </ul>
+          <p className="mt-3 text-zinc-400">
+            Every page of this site loads Vercel Web Analytics, which records page views automatically.
+            According to{" "}
+            <a
+              href="https://vercel.com/docs/analytics/privacy-policy"
+              className="underline hover:text-zinc-300"
+            >
+              Vercel&apos;s documentation
+            </a>
+            , a page view may include the time, page URL and filtered query parameters, referrer,
+            approximate location, device type, operating system, and browser. Vercel states that it
+            does this without third-party cookies and identifies visitors by a hash created from the
+            request. OpsForge does not send custom events to it, and the content you paste into tools
+            is not part of the page URL.
+          </p>
           <p className="mt-3 text-zinc-400">
             OpsForge does not currently store pasted configuration or analysis input by design, but
             product features and hosting configurations may change over time. Any change to this

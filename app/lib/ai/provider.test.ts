@@ -21,23 +21,36 @@ describe("fetchWithTimeout", () => {
     // in-flight request to actually finish.
     const slowFetch = vi.fn((_url: string, init?: RequestInit) => {
       return new Promise<Response>((resolve, reject) => {
-        const timer = setTimeout(() => resolve(new Response("too late", { status: 200 })), 200);
+        const timer = setTimeout(() => resolve(new Response("too late", { status: 200 })), 60_000);
         init?.signal?.addEventListener("abort", () => {
           clearTimeout(timer);
           reject(new DOMException("The operation was aborted.", "AbortError"));
         });
       });
     });
+    vi.useFakeTimers();
     vi.stubGlobal("fetch", slowFetch);
 
-    const start = Date.now();
-    await expect(fetchWithTimeout("https://example.invalid", {}, 10)).rejects.toBeDefined();
-    const elapsed = Date.now() - start;
+    try {
+      let outcome = "pending";
+      const request = fetchWithTimeout("https://example.invalid", {}, 10_000).then(
+        () => (outcome = "resolved"),
+        (error: Error) => (outcome = error.name)
+      );
 
-    // Must fail close to the 10ms timeout, not wait for the 200ms response.
-    expect(elapsed).toBeLessThan(150);
+      // Not a moment early, and not a moment late.
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(outcome).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBe("AbortError");
 
-    vi.unstubAllGlobals();
+      await request;
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("resolves normally when the response arrives before the timeout", async () => {

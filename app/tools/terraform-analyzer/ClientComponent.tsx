@@ -1515,45 +1515,98 @@ function analyzeSensitiveVariables(terraformText: string): Finding[] {
   return findings;
 }
 
-function hasObviousTerraformSyntaxIssue(terraformText: string): boolean {
-  const sanitized = terraformText
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/#.*$/gm, "")
-    .replace(/\/\/.*$/gm, "");
+// Returns the index of the line break that ends the closing-marker line of a
+// heredoc whose `<<EOF` / `<<-EOF` opener ends at `bodyStart` (or the end of
+// the text if that line is the last). The closing-marker line holds only the
+// marker, with surrounding whitespace allowed. Returns null if the marker
+// never appears, so an unclosed heredoc is reported as incomplete syntax.
+function skipHeredocBody(text: string, bodyStart: number, marker: string): number | null {
+  let lineStart = bodyStart;
 
+  while (lineStart < text.length) {
+    const newlineIndex = text.indexOf("\n", lineStart);
+    const lineEnd = newlineIndex === -1 ? text.length : newlineIndex;
+
+    if (text.slice(lineStart, lineEnd).trim() === marker) {
+      return lineEnd;
+    }
+
+    lineStart = lineEnd + 1;
+  }
+
+  return null;
+}
+
+const HEREDOC_OPENER = /<<-?([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\r?\n/y;
+
+// One left-to-right pass that tells strings, heredocs and comments apart, so
+// that `"https://..."` and `"#ff0000"` are not cut short as comments, and
+// braces, brackets or quotes inside a heredoc body or a comment are never
+// counted as syntax.
+function hasObviousTerraformSyntaxIssue(terraformText: string): boolean {
+  // The text with comments removed and strings/heredocs kept verbatim, for
+  // the trailing unclosed-block check below.
+  let sanitized = "";
   let braceDepth = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
-  let inSingleQuote = false;
-  let inDoubleQuote = false;
-  let escaped = false;
+  let index = 0;
 
-  for (let index = 0; index < sanitized.length; index += 1) {
-    const char = sanitized[index];
+  while (index < terraformText.length) {
+    const char = terraformText[index];
+    const nextChar = terraformText[index + 1];
 
-    if (escaped) {
-      escaped = false;
+    if (char === '"') {
+      const end = skipStringLiteral(terraformText, index);
+      sanitized += terraformText.slice(index, end);
+      index = end;
       continue;
     }
 
-    if (char === "\\") {
-      escaped = true;
+    if (char === "#" || (char === "/" && nextChar === "/")) {
+      const end = skipLineComment(terraformText, index);
+      sanitized += terraformText.slice(index, end).replace(/[^\n]/g, " ");
+      index = end;
       continue;
     }
 
-    if (char === "'" && !inDoubleQuote) {
-      inSingleQuote = !inSingleQuote;
+    if (char === "/" && nextChar === "*") {
+      const end = skipBlockComment(terraformText, index);
+      sanitized += terraformText.slice(index, end).replace(/[^\n]/g, " ");
+      index = end;
       continue;
     }
 
-    if (char === '"' && !inSingleQuote) {
-      inDoubleQuote = !inDoubleQuote;
+    // Heredoc bodies are literal text. A heredoc that never closes is
+    // incomplete syntax.
+    if (char === "<" && nextChar === "<") {
+      HEREDOC_OPENER.lastIndex = index;
+      const opener = HEREDOC_OPENER.exec(terraformText);
+
+      if (opener) {
+        const end = skipHeredocBody(terraformText, index + opener[0].length, opener[1]);
+        if (end === null) {
+          return true;
+        }
+        sanitized += terraformText.slice(index, end);
+        index = end;
+        continue;
+      }
+    }
+
+    // HCL has no single-quoted strings, but text between a pair of stray
+    // apostrophes has always been treated as opaque here; that is kept for
+    // apostrophes outside strings, heredocs and comments.
+    if (char === "'") {
+      const closeIndex = terraformText.indexOf("'", index + 1);
+      const end = closeIndex === -1 ? terraformText.length : closeIndex + 1;
+      sanitized += terraformText.slice(index, end);
+      index = end;
       continue;
     }
 
-    if (inSingleQuote || inDoubleQuote) {
-      continue;
-    }
+    sanitized += char;
+    index += 1;
 
     if (char === "{") braceDepth += 1;
     if (char === "}") braceDepth -= 1;

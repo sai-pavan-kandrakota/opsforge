@@ -3,7 +3,8 @@ import type { Metadata } from "next";
 import SiteFooter from "@/app/components/SiteFooter";
 import SiteHeader from "@/app/components/SiteHeader";
 
-const today = new Date().toISOString().split("T")[0];
+// Change this together with the policy text below.
+const LAST_UPDATED = "2026-12-19";
 
 export const metadata: Metadata = {
   title: "Privacy Policy - OpsForge",
@@ -19,7 +20,7 @@ export default function PrivacyPage() {
       <div className="mx-auto max-w-4xl px-4 py-12 sm:px-6 lg:px-8">
         <div className="mb-8 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6">
           <h1 className="text-3xl font-bold text-white">Privacy Policy</h1>
-          <p className="mt-3 text-zinc-400">Last updated: {today}</p>
+          <p className="mt-3 text-zinc-400">Last updated: {LAST_UPDATED}</p>
         </div>
 
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6">
@@ -36,7 +37,9 @@ export default function PrivacyPage() {
           <p className="mt-3 text-zinc-400">
             Many OpsForge tools perform static analysis locally in your browser. When you paste
             configuration into a tool, the analysis runs on your device in the browser&apos;s JavaScript
-            environment and does not intentionally transmit your pasted content to a remote backend.
+            environment and does not transmit your pasted content to a remote backend. The one exception
+            is the optional &quot;Explain with AI&quot; action described below, which sends content when you
+            click it.
           </p>
           <p className="mt-3 text-zinc-400">
             Please be aware that the site may still make standard network requests to load resources
@@ -49,16 +52,28 @@ export default function PrivacyPage() {
         <section className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6">
           <h2 className="text-lg font-semibold text-white">AI-assisted explanations (opt-in)</h2>
           <p className="mt-3 text-zinc-400">
-            The Kubernetes Manifest Analyzer, the Dockerfile Analyzer, and the Terraform Analyzer
-            each include an optional &quot;Explain with AI&quot; action on individual findings.
-            This action only runs when you click it. When you do, the specific finding you clicked
-            plus a minimal amount of surrounding context is sent to a third-party AI model provider
-            to generate an explanation and suggested fix: for the Kubernetes Analyzer, that is the
-            one resource the finding belongs to (not your full pasted input); for the Dockerfile
-            Analyzer, that is the Dockerfile you pasted; for the Terraform Analyzer, that is the
-            Terraform configuration you pasted. Other OpsForge tools do not have this feature yet
-            and do not send pasted content anywhere, and the deterministic analysis itself always
-            runs entirely in your browser, whether or not you ever use this AI feature.
+            Four analyzers include an optional &quot;Explain with AI&quot; action on individual
+            findings. It only runs when you click it. The analysis itself always runs in your browser,
+            whether or not you use this feature, and the other OpsForge tools do not have it. When you
+            click it, the finding you clicked is sent through the OpsForge server to a third-party AI
+            model provider to generate an explanation and suggested fix, together with:
+          </p>
+          <ul className="mt-3 list-disc pl-5 text-zinc-400">
+            <li>
+              Kubernetes Manifest Analyzer: the complete YAML of the one resource the finding belongs
+              to, and its kind, name, and namespace. Other resources you pasted are not sent.
+            </li>
+            <li>Dockerfile Analyzer: the entire Dockerfile you pasted.</li>
+            <li>Terraform Analyzer: the entire Terraform configuration you pasted.</li>
+            <li>GitHub Actions Analyzer: the entire workflow YAML you pasted.</li>
+          </ul>
+          <p className="mt-3 text-zinc-400">
+            Before anything is sent to the provider, the OpsForge server checks it for text that looks
+            like a credential and refuses the request if it finds any. This check recognizes known
+            patterns only. It can miss credentials, it does not remove or mask anything, and it is not
+            a guarantee: a credential it does not recognize is sent to the provider with the rest of
+            the content. Do not use this feature on files or content containing secrets or
+            credentials.
           </p>
           <p className="mt-3 text-zinc-400">
             This feature calls Anthropic&apos;s commercial API. Per Anthropic&apos;s own published policy at
@@ -73,8 +88,7 @@ export default function PrivacyPage() {
               Anthropic&apos;s current data-training policy
             </a>{" "}
             for the authoritative, up-to-date statement. OpsForge itself does not log content sent
-            for this feature beyond request metadata (timing and success/failure). Do not use this
-            feature on configuration containing secrets or credentials.
+            for this feature, only request metadata (timing and success/failure).
           </p>
         </section>
 

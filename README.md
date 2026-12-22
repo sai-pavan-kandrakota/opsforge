@@ -28,7 +28,8 @@ and paste in a real manifest, Dockerfile, workflow, or policy to see it work.
   `npm install` is only needed if you want to run it locally or read/modify
   the source.
 - **Processing happens client-side** — pasted configuration is analyzed in
-  your browser's JavaScript, not sent to a backend for the analysis itself
+  your browser's JavaScript, not sent to a backend for the analysis itself.
+  The optional "Explain with AI" action is the exception
   (see [Privacy](#privacy) below for the full picture).
 - **No account required** — paste and go.
 
@@ -55,9 +56,12 @@ and paste in a real manifest, Dockerfile, workflow, or policy to see it work.
   YAML, Terraform, Dockerfiles, GitHub Actions workflows, and IAM policies
   are parsed and checked client-side.
 - No account or sign-in is currently required to use any tool.
-- No tool sends the content you paste or type to an external API — there is
-  no `fetch`, `XMLHttpRequest`, or third-party analytics call anywhere in
-  the tool logic.
+- The analysis never sends the content you paste or type anywhere. The
+  Kubernetes, Dockerfile, Terraform, and GitHub Actions analyzers also have an
+  optional "Explain with AI" action that, only when clicked, sends the finding
+  and the related resource or file to an AI provider (Anthropic). Content that
+  looks like it contains a credential is refused first, but that screening is
+  pattern-based and can miss some, so do not use it on content with secrets.
 - Results (findings, generated YAML, formatted output) are produced locally
   by the application in your browser session.
 
@@ -121,8 +125,9 @@ app/
 
 Most OpsForge tools are static analyzers or generators that process the
 input you provide entirely within your browser's JavaScript environment —
-pasted configuration is not intentionally transmitted to a backend for
-analysis. Standard network requests still occur to load the site itself
+pasted configuration is not transmitted to a backend for analysis. The
+optional "Explain with AI" action does send content to an AI provider when you
+click it. Standard network requests still occur to load the site itself
 (fonts, scripts, pages), and hosting infrastructure may keep standard
 request logs. See the [Privacy Policy](/privacy) page in the app for the
 current, authoritative description of data handling.

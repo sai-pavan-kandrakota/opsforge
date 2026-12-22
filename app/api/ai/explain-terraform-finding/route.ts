@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { validateExplainFindingRequest } from "@/app/tools/terraform-analyzer/explainTypes";
+import { findHardcodedSecrets } from "@/app/tools/terraform-analyzer/hardcodedSecrets";
 import { ExplainErrorResponse, ExplainFindingResponse } from "@/app/lib/ai/explainShared";
-import { scanForSecrets } from "@/app/lib/ai/redact";
+import { scanRequestForSecrets } from "@/app/lib/ai/redact";
 import { checkRateLimit, getClientKey } from "@/app/lib/ai/rateLimit";
 import { AnalyzerIdentity, requestExplanation } from "@/app/lib/ai/provider";
 import { classifyCorrectedTerraformSnippet } from "@/app/lib/ai/terraformSnippetValidation";
@@ -47,11 +48,32 @@ export async function POST(
     });
   }
 
-  const combinedText = `${body.finding.title} ${body.finding.description} ${
-    body.finding.recommendation ?? ""
-  } ${body.terraformText}`;
+  // Runs before the credential scan, which is the expensive step: rejected
+  // content counts too, so it cannot be used to repeat that scan for free.
+  //
+  // Same limiter code as every AI explain route, keyed the same way - but
+  // see app/lib/ai/rateLimit.ts for why that does not mean a verified
+  // shared budget across routes on Vercel specifically. Treat this as an
+  // independent, per-route, per-instance ~8-per-5-minutes limit.
+  if (!checkRateLimit(getClientKey(request))) {
+    return errorResponse(429, {
+      error: "rate_limited",
+      message: "Too many AI explanation requests. Try again in a few minutes.",
+    });
+  }
 
-  const secretScan = scanForSecrets(combinedText);
+  // Covers every caller-supplied string that would reach the provider, and whatever
+  // the analyzer itself reports as a hardcoded secret.
+  const secretScan = scanRequestForSecrets(
+    "terraform",
+    body.terraformText,
+    [
+      body.finding.title,
+      body.finding.description,
+      body.finding.recommendation,
+    ],
+    findHardcodedSecrets(body.terraformText)
+  );
 
   if (secretScan.status === "secret_detected") {
     return errorResponse(400, {
@@ -68,17 +90,6 @@ export async function POST(
       error: "invalid_request",
       message:
         "Input could not be fully checked for credentials - it appears to contain an unterminated comment, string, or heredoc. Fix the Terraform syntax and try again.",
-    });
-  }
-
-  // Same limiter code as every AI explain route, keyed the same way - but
-  // see app/lib/ai/rateLimit.ts for why that does not mean a verified
-  // shared budget across routes on Vercel specifically. Treat this as an
-  // independent, per-route, per-instance ~8-per-5-minutes limit.
-  if (!checkRateLimit(getClientKey(request))) {
-    return errorResponse(429, {
-      error: "rate_limited",
-      message: "Too many AI explanation requests. Try again in a few minutes.",
     });
   }
 

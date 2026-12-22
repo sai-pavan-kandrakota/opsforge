@@ -26,6 +26,8 @@ export type AiExplainPanelProps = {
   // e.g. "Suggested YAML" for Kubernetes, "Suggested Dockerfile snippet"
   // for Dockerfile - the only piece of copy that varies by analyzer.
   snippetLabel: string;
+  // What is sent along with the finding, e.g. "the Dockerfile you pasted".
+  sentContent: string;
   onExplain: () => void;
   onRetry: () => void;
   onCollapse: () => void;
@@ -34,6 +36,7 @@ export type AiExplainPanelProps = {
 export default function AiExplainPanel({
   state,
   snippetLabel,
+  sentContent,
   onExplain,
   onRetry,
   onCollapse,
@@ -41,12 +44,21 @@ export default function AiExplainPanel({
   return (
     <div className="mt-4 border-t border-zinc-800 pt-4">
       {state.status === "idle" && (
-        <button
-          onClick={onExplain}
-          className="rounded-lg border border-teal-700/60 px-3 py-1.5 text-xs font-medium text-teal-300 hover:border-teal-500 hover:text-teal-200"
-        >
-          Explain with AI
-        </button>
+        <>
+          <button
+            onClick={onExplain}
+            className="rounded-lg border border-teal-700/60 px-3 py-1.5 text-xs font-medium text-teal-300 hover:border-teal-500 hover:text-teal-200"
+          >
+            Explain with AI
+          </button>
+          <p className="mt-2 text-xs text-zinc-500">
+            Sends this finding and {sentContent} to an AI provider. Screening can miss credentials;
+            don&apos;t use it with secrets.{" "}
+            <a href="/privacy" className="underline hover:text-zinc-300">
+              Details
+            </a>
+          </p>
+        </>
       )}
 
       {state.status === "loading" && (

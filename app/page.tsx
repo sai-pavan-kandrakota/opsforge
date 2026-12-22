@@ -281,8 +281,9 @@ export default function Home() {
             OpsForge is a set of practical analyzers for DevOps and SRE work: analyze, validate,
             and troubleshoot Kubernetes manifests, Terraform configurations, Dockerfiles, GitHub
             Actions workflows, Helm charts, and AWS IAM policies — plus a deterministic incident
-            analyzer for triaging production issues. Everything runs locally in your browser;
-            nothing is sent to a server.
+            analyzer for triaging production issues. All analysis runs locally in your browser.
+            Content is only sent to an AI provider if you choose &quot;Explain with AI&quot; on a
+            finding.
           </p>
 
           <div className="mt-10 flex flex-col items-center justify-center gap-4 sm:flex-row">
@@ -323,10 +324,10 @@ export default function Home() {
             <h2 className="text-lg font-semibold text-white">What is OpsForge?</h2>
             <p className="mt-3 text-sm text-zinc-400">
               OpsForge provides practical, browser-based DevOps and SRE tools that work where
-              engineers work — in the browser. Many OpsForge tools run entirely locally in your
-              browser and perform static analysis of configuration, YAML, Terraform, Dockerfiles,
-              GitHub Actions workflows, and IAM policies without sending your configuration to a
-              backend.
+              engineers work — in the browser. The static analysis of configuration, YAML,
+              Terraform, Dockerfiles, GitHub Actions workflows, and IAM policies runs locally in
+              your browser. Four analyzers also offer an optional &quot;Explain with AI&quot; action,
+              which sends the finding and related content to an AI provider when you click it.
             </p>
           </div>
  

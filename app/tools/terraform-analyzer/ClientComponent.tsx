@@ -6,6 +6,15 @@ import AiExplainPanel, { ExplainUiState } from "@/app/components/AiExplainPanel"
 import { hashContentForKey } from "@/app/lib/ai/contentHashKey";
 import { isValidExplainFindingResult, toCanonicalSeverity } from "@/app/lib/ai/explainShared";
 import { ExplainFindingRequest } from "./explainTypes";
+import {
+  findHardcodedAssignments,
+  findHardcodedLines,
+  findUnmarkedSensitiveVariables,
+  hasAwsAccessKey,
+  skipBlockComment,
+  skipLineComment,
+  skipStringLiteral,
+} from "./hardcodedSecrets";
 
 type Severity = "PASS" | "WARNING" | "CRITICAL";
 type Category = "Security" | "Reliability" | "Networking" | "Governance";
@@ -128,83 +137,6 @@ output "vpc_id" {
 output "db_endpoint" {
   value = aws_db_instance.app.address
 }`;
-
-// Returns the index just past the double-quoted string starting at `index`
-// (which must point at the opening `"`), honoring `\"` escapes. HCL has no
-// single-quoted strings, so `'` is never treated as a string delimiter.
-function skipStringLiteral(text: string, index: number): number {
-  let i = index + 1;
-
-  while (i < text.length) {
-    if (text[i] === "\\") {
-      i += 2;
-      continue;
-    }
-    if (text[i] === '"') {
-      return i + 1;
-    }
-    i += 1;
-  }
-
-  return text.length;
-}
-
-// Returns the index just past a `#`/`//` line comment starting at `index`.
-function skipLineComment(text: string, index: number): number {
-  const newlineIndex = text.indexOf("\n", index);
-  return newlineIndex === -1 ? text.length : newlineIndex + 1;
-}
-
-// Returns the index just past the closing `*/` of a block comment starting
-// at `index` (which must point at the opening `/*`).
-function skipBlockComment(text: string, index: number): number {
-  const closeIndex = text.indexOf("*/", index + 2);
-  return closeIndex === -1 ? text.length : closeIndex + 2;
-}
-
-// Returns `text` with every `#`/`//` line comment and `/* */` block comment
-// blanked out (replaced with spaces), while leaving string-literal contents
-// and every non-comment character untouched. Newlines inside a blanked
-// comment span are preserved exactly, so line numbers and line-by-line
-// splitting stay aligned with the original text. Used to make regex-based
-// secret scans immune to a secret-shaped value that only appears inside a
-// comment, mirroring the comment-safety already applied to block extraction
-// via skipLineComment/skipBlockComment/skipStringLiteral.
-function stripComments(text: string): string {
-  let result = "";
-  let index = 0;
-
-  while (index < text.length) {
-    const char = text[index];
-    const nextChar = text[index + 1];
-
-    if (char === '"') {
-      const end = skipStringLiteral(text, index);
-      result += text.slice(index, end);
-      index = end;
-      continue;
-    }
-
-    if (char === "#" || (char === "/" && nextChar === "/")) {
-      const end = skipLineComment(text, index);
-      result += text.slice(index, end).replace(/[^\n]/g, " ");
-      index = end;
-      continue;
-    }
-
-    if (char === "/" && nextChar === "*") {
-      const end = skipBlockComment(text, index);
-      result += text.slice(index, end).replace(/[^\n]/g, " ");
-      index = end;
-      continue;
-    }
-
-    result += char;
-    index += 1;
-  }
-
-  return result;
-}
 
 // Scans the full text for `resource "<resourceType>" "<name>" {` headers,
 // treating `#`/`//` line comments, `/* */` block comments, and `"..."`
@@ -373,49 +305,6 @@ function findEnclosingBlockAt(
 function isEgressContext(terraformText: string, openIndex: number, block: string): boolean {
   const headerWindow = terraformText.slice(Math.max(0, openIndex - 40), openIndex);
   return /egress\s*$/i.test(headerWindow) || /type\s*=\s*["']egress["']/i.test(block);
-}
-
-function isTerraformReferenceLike(value: string): boolean {
-  const normalized = value.trim();
-  if (!normalized) {
-    return true;
-  }
-
-  return (
-    normalized.startsWith("var.") ||
-    normalized.startsWith("local.") ||
-    normalized.startsWith("data.") ||
-    normalized.startsWith("module.") ||
-    normalized.includes("${") ||
-    normalized.includes("file(") ||
-    normalized.includes("sensitive(") ||
-    normalized.includes("jsondecode(") ||
-    normalized.includes("yamldecode(") ||
-    normalized.includes("aws_") ||
-    normalized.includes("random_") ||
-    normalized.includes("tls_") ||
-    normalized.includes("data.") ||
-    normalized.includes("lookup(") ||
-    normalized.includes("join(")
-  );
-}
-
-function extractLiteralValue(rawValue: string): string | null {
-  const trimmed = rawValue.trim();
-
-  if (!trimmed) {
-    return null;
-  }
-
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1);
-  }
-
-  if (/^<<-?\w+/.test(trimmed)) {
-    return trimmed.replace(/^<<-?\w+/, "").trim();
-  }
-
-  return trimmed;
 }
 
 function analyzeIamPolicy(terraformText: string): Finding[] {
@@ -1597,68 +1486,30 @@ function analyzeMonitoring(terraformText: string): Finding[] {
 
 function analyzeSensitiveVariables(terraformText: string): Finding[] {
   const findings: Finding[] = [];
-  const variableBlocks = terraformText.match(/variable\s+"[^"]+"\s*\{[\s\S]*?\}/gim) || [];
 
-  for (const block of variableBlocks) {
-    const nameMatch = block.match(/variable\s+"([^"]+)"/i);
-    const variableName = nameMatch ? nameMatch[1] : "";
-    const loweredName = variableName.toLowerCase();
-    const isSensitiveName =
-      /password|secret|token|key|api_key|client_secret|private_key|credential/i.test(loweredName);
-    const isMarkedSensitive = /sensitive\s*=\s*true/i.test(block);
-    const hasLiteralDefault = /default\s*=\s*["'][^"']+["']/i.test(block);
-
-    if (isSensitiveName && !isMarkedSensitive && hasLiteralDefault) {
-      findings.push({
-        title: `Sensitive variable should be marked sensitive: ${variableName}`,
-        severity: "WARNING",
-        category: "Security",
-        description:
-          "A variable whose name suggests it contains secrets or credentials appears to be defined without sensitive = true.",
-        recommendation:
-          "Add sensitive = true to the variable declaration so Terraform does not display it in plans and UI output.",
-      });
-    }
+  for (const { variableName } of findUnmarkedSensitiveVariables(terraformText)) {
+    findings.push({
+      title: `Sensitive variable should be marked sensitive: ${variableName}`,
+      severity: "WARNING",
+      category: "Security",
+      description:
+        "A variable whose name suggests it contains secrets or credentials appears to be defined without sensitive = true.",
+      recommendation:
+        "Add sensitive = true to the variable declaration so Terraform does not display it in plans and UI output.",
+    });
   }
 
-  const literalSecretLines = stripComments(terraformText)
-    .split(/\r?\n/)
-    .filter((line) => /(?:password|secret|token|access_key|secret_key|api_key|private_key|client_secret|db_password)/i.test(line));
-
-  for (const line of literalSecretLines) {
-    const match = line.match(/([A-Za-z0-9_]*(?:password|secret|token|access_key|secret_key|api_key|private_key|client_secret|db_password)[A-Za-z0-9_]*)\s*=\s*(.+)/i);
-    if (!match) continue;
-
-    const [, key, rawValue] = match;
-    const trimmedValue = rawValue.trim();
-    const literalValue = extractLiteralValue(trimmedValue);
-
-    if (
-      !literalValue ||
-      !literalValue.length ||
-      isTerraformReferenceLike(literalValue) ||
-      literalValue === "null" ||
-      literalValue === "true" ||
-      literalValue === "false"
-    ) {
-      continue;
-    }
-
-    const lowerKey = key.toLowerCase();
-    const sensitiveName = /password|secret|token|access_key|secret_key|api_key|private_key|client_secret|db_password/.test(lowerKey);
-
-    if (sensitiveName) {
-      findings.push({
-        title: `Hardcoded secret value detected: ${key}`,
-        severity: "CRITICAL",
-        category: "Security",
-        description:
-          "The supplied Terraform contains a literal secret-like value assigned to a sensitive field. This is a high-risk configuration pattern unless the value is being sourced from a secure external reference.",
-        recommendation:
-          "Move the value to a secret manager, environment variable, or Terraform variable marked sensitive = true instead of hardcoding the value in the configuration.",
-      });
-      break;
-    }
+  const [hardcodedLine] = findHardcodedLines(terraformText);
+  if (hardcodedLine) {
+    findings.push({
+      title: `Hardcoded secret value detected: ${hardcodedLine.key}`,
+      severity: "CRITICAL",
+      category: "Security",
+      description:
+        "The supplied Terraform contains a literal secret-like value assigned to a sensitive field. This is a high-risk configuration pattern unless the value is being sourced from a secure external reference.",
+      recommendation:
+        "Move the value to a secret manager, environment variable, or Terraform variable marked sensitive = true instead of hardcoding the value in the configuration.",
+    });
   }
 
   return findings;
@@ -1786,46 +1637,7 @@ export function analyzeTerraform(terraformText: string): Finding[] {
     });
   }
 
-  const secretLikeAssignments = [
-    "password",
-    "secret",
-    "token",
-    "access_key",
-    "secret_key",
-    "api_key",
-    "private_key",
-    "client_secret",
-    "db_password",
-  ];
-
-  const hardcodedSecretMatches: string[] = [];
-  const secretPattern =
-    /(^|\s)([A-Za-z0-9_]*(?:password|secret|token|access_key|secret_key|api_key|private_key|client_secret|db_password)[A-Za-z0-9_]*)\s*=\s*["']([^"']+)["']/gim;
-  const secretScanText = stripComments(terraformText);
-
-  for (const match of secretScanText.matchAll(secretPattern)) {
-    const key = match[2]?.trim() ?? "";
-    const rawValue = match[3]?.trim() ?? "";
-    const isNormalReference =
-      rawValue.includes("var.") ||
-      rawValue.includes("local.") ||
-      rawValue.includes("data.") ||
-      rawValue.includes("aws_iam") ||
-      rawValue.includes("${") ||
-      rawValue.includes("file(") ||
-      rawValue.includes("jsondecode(") ||
-      rawValue.includes("sensitive(") ||
-      rawValue.includes("random_");
-
-    if (
-      !isNormalReference &&
-      secretLikeAssignments.some((item) => key.toLowerCase().includes(item))
-    ) {
-      hardcodedSecretMatches.push(`${key}=${rawValue}`);
-    }
-  }
-
-  if (hardcodedSecretMatches.length > 0) {
+  if (findHardcodedAssignments(terraformText).length > 0) {
     findings.push({
       title: "Hardcoded secret detected",
       severity: "CRITICAL",
@@ -1845,9 +1657,7 @@ export function analyzeTerraform(terraformText: string): Finding[] {
     });
   }
 
-  const awsAccessKeyPattern =
-    /(?:\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b|access_key\s*=\s*["'](?:AKIA|ASIA)[A-Z0-9]{12,}["'])/g;
-  if (awsAccessKeyPattern.test(terraformText)) {
+  if (hasAwsAccessKey(terraformText)) {
     findings.push({
       title: "AWS access key pattern detected",
       severity: "CRITICAL",
@@ -2344,6 +2154,7 @@ function FindingCard({
       <AiExplainPanel
         state={explainState}
         snippetLabel="Suggested Terraform snippet"
+        sentContent="the Terraform you pasted"
         onExplain={explainFinding}
         onRetry={explainFinding}
         onCollapse={() => setExplainState({ status: "idle" })}

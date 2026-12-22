@@ -5,7 +5,7 @@ import {
   ExplainFindingResponse,
   validateExplainFindingRequest,
 } from "@/app/tools/kubernetes-analyzer/explainTypes";
-import { containsLikelySecret } from "@/app/lib/ai/redact";
+import { scanRequestForSecrets } from "@/app/lib/ai/redact";
 import { checkRateLimit, getClientKey } from "@/app/lib/ai/rateLimit";
 import { AnalyzerIdentity, requestExplanation } from "@/app/lib/ai/provider";
 import { classifyCorrectedYaml } from "@/app/lib/ai/yamlValidation";
@@ -50,21 +50,44 @@ export async function POST(
     });
   }
 
-  const combinedText = `${body.finding.title} ${body.finding.description} ${
-    body.finding.recommendation ?? ""
-  } ${body.resourceYaml}`;
+  // Runs before the credential scan, which is the expensive step: rejected
+  // content counts too, so it cannot be used to repeat that scan for free.
+  if (!checkRateLimit(getClientKey(request))) {
+    return errorResponse(429, {
+      error: "rate_limited",
+      message: "Too many AI explanation requests. Try again in a few minutes.",
+    });
+  }
 
-  if (containsLikelySecret(combinedText)) {
+  // Covers every caller-supplied string that would reach the provider.
+  // This analyzer has no hardcoded-secret rule of its own to enforce.
+  const secretScan = scanRequestForSecrets(
+    "kubernetes",
+    body.resourceYaml,
+    [
+      body.finding.title,
+      body.finding.description,
+      body.finding.recommendation,
+      body.resourceKind,
+      body.resourceName,
+      body.resourceNamespace,
+    ],
+    []
+  );
+
+  if (secretScan.status === "secret_detected") {
     return errorResponse(400, {
       error: "invalid_request",
       message: "Input appears to contain a credential-shaped value and was not sent to the AI provider.",
     });
   }
 
-  if (!checkRateLimit(getClientKey(request))) {
-    return errorResponse(429, {
-      error: "rate_limited",
-      message: "Too many AI explanation requests. Try again in a few minutes.",
+  if (secretScan.status === "scan_incomplete") {
+    // Fail closed: content that could not be fully examined is not sent.
+    return errorResponse(400, {
+      error: "invalid_request",
+      message:
+        "Input could not be fully checked for credentials - it appears to contain invalid YAML. Fix the manifest and try again.",
     });
   }
 

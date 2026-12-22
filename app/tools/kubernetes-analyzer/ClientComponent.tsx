@@ -2279,6 +2279,7 @@ export default function KubernetesAnalyzer() {
                                                         <AiExplainPanel
                                                           state={state}
                                                           snippetLabel="Suggested YAML"
+                                                          sentContent="this resource's YAML"
                                                           onExplain={() => explainCheck(explainKey, resource, check)}
                                                           onRetry={() => explainCheck(explainKey, resource, check)}
                                                           onCollapse={() =>

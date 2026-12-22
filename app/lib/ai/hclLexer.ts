@@ -94,6 +94,16 @@ export function sanitizeHcl(text: string): SanitizeResult {
   return { sanitized: result, ok };
 }
 
+// Blanks comments only. A heredoc is kept as it is: "#" and "//" in it belong to
+// whatever it holds.
+export function stripHclComments(text: string): string {
+  const blank = (part: string) => part.replace(/[^\n]/g, " ");
+  return text.replace(
+    /"(?:\\[^\n]|[^"\\\n])*"?|(#|\/\/)[^\n]*|(\/\*)[\s\S]*?(?:\*\/|$)|<<-?[ \t]*([A-Za-z_]\w*)[\s\S]*?(?:\n[ \t]*\3\b|$)/g,
+    (part, line, block) => (line || block ? blank(part) : part)
+  );
+}
+
 export function isBalanced(sanitized: string): boolean {
   const stack: string[] = [];
   const closerFor: Record<string, string> = { "}": "{", "]": "[", ")": "(" };

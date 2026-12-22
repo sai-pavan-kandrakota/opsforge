@@ -326,7 +326,7 @@ export default function Home() {
               OpsForge provides practical, browser-based DevOps and SRE tools that work where
               engineers work — in the browser. The static analysis of configuration, YAML,
               Terraform, Dockerfiles, GitHub Actions workflows, and IAM policies runs locally in
-              your browser. Four analyzers also offer an optional &quot;Explain with AI&quot; action,
+              your browser. Five analyzers also offer an optional &quot;Explain with AI&quot; action,
               which sends the finding and related content to an AI provider when you click it.
             </p>
           </div>

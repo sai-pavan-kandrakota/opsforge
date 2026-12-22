@@ -4,7 +4,7 @@ import SiteFooter from "@/app/components/SiteFooter";
 import SiteHeader from "@/app/components/SiteHeader";
 
 // Change this together with the policy text below.
-const LAST_UPDATED = "2026-12-19";
+const LAST_UPDATED = "2026-12-22";
 
 export const metadata: Metadata = {
   title: "Privacy Policy - OpsForge",
@@ -52,7 +52,7 @@ export default function PrivacyPage() {
         <section className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6">
           <h2 className="text-lg font-semibold text-white">AI-assisted explanations (opt-in)</h2>
           <p className="mt-3 text-zinc-400">
-            Four analyzers include an optional &quot;Explain with AI&quot; action on individual
+            Five analyzers include an optional &quot;Explain with AI&quot; action on individual
             findings. It only runs when you click it. The analysis itself always runs in your browser,
             whether or not you use this feature, and the other OpsForge tools do not have it. When you
             click it, the finding you clicked is sent through the OpsForge server to a third-party AI
@@ -66,11 +66,20 @@ export default function PrivacyPage() {
             <li>Dockerfile Analyzer: the entire Dockerfile you pasted.</li>
             <li>Terraform Analyzer: the entire Terraform configuration you pasted.</li>
             <li>GitHub Actions Analyzer: the entire workflow YAML you pasted.</li>
+            <li>
+              AWS IAM Policy Analyzer: your browser sends the whole policy to the OpsForge server, which
+              re-runs the analysis to find the finding. Only the policy statement(s) that finding cites
+              (every statement, for a finding about the whole policy) and the policy&apos;s Version are sent
+              on to the provider; other statements are not. Before that, 12-digit AWS account IDs are
+              replaced by labels such as ACCOUNT_ID_1, and sts:ExternalId values by labels such as
+              EXTERNAL_ID_1, in the statements and in the finding text. Nothing else in the policy is
+              masked. This analyzer never calls AWS or reads anything from an AWS account.
+            </li>
           </ul>
           <p className="mt-3 text-zinc-400">
             Before anything is sent to the provider, the OpsForge server checks it for text that looks
             like a credential and refuses the request if it finds any. This check recognizes known
-            patterns only. It can miss credentials, it does not remove or mask anything, and it is not
+            patterns only. It can miss credentials, it does not remove or mask credentials, and it is not
             a guarantee: a credential it does not recognize is sent to the provider with the rest of
             the content. Do not use this feature on files or content containing secrets or
             credentials.

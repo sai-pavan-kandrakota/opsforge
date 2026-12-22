@@ -9,7 +9,7 @@ import ClientComponent from "./ClientComponent";
 export const metadata: Metadata = {
   title: "AWS IAM Policy Analyzer | Least-Privilege & Wildcard Review",
   description:
-    "Analyze IAM policies for wildcard actions, overly broad resources, and least-privilege risks before permissions are applied in AWS."
+    "Review AWS IAM identity, resource-based and role trust policies for wildcard and admin-equivalent access, privilege escalation paths, public or cross-account principals, and weak conditions. Runs in your browser."
 };
 
 export default function Page() {
@@ -25,22 +25,27 @@ export default function Page() {
 
         <div className="mb-8 rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 text-sm text-zinc-400 md:text-base">
           <p>
-            Use this AWS IAM policy analyzer to review permission documents for the common patterns that lead to
-            overly broad access. It is useful for engineers and security reviewers who need to spot wildcard actions,
-            wildcard resources, and least-privilege gaps before policies are applied. The browser-side review is
-            intentionally conservative and focuses on explicit policy text rather than live AWS state.
+            Use this AWS IAM policy analyzer to review identity-based, resource-based and role trust policies for the
+            patterns that lead to overly broad access. Each finding names the statement and line it comes from, a
+            severity and a confidence level, and how to narrow the permission. Analysis runs in your browser on the
+            policy text alone: it does not call AWS and does not determine effective permissions, which also depend on
+            every other policy, SCP and permissions boundary that applies. The optional &quot;Explain with AI&quot;
+            action sends the finding and the policy statements it cites, with AWS account IDs and sts:ExternalId
+            values masked, to an AI provider.
           </p>
         </div>
 
         <section className="mb-8 rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
           <h2 className="mb-4 text-sm font-semibold uppercase tracking-[0.2em] text-zinc-500">What it checks</h2>
           <ul className="grid gap-2 text-sm text-zinc-400 md:grid-cols-2">
-            <li>• IAM policy JSON structure and versioning</li>
-            <li>• Action = &quot;*&quot; and wildcard action patterns</li>
-            <li>• Resource = &quot;*&quot; and wildcard resource use</li>
-            <li>• broad permissions that merit review</li>
-            <li>• least-privilege concerns in statements</li>
-            <li>• explicit policy risk signals from supplied JSON</li>
+            <li>• Policy JSON structure, duplicate keys, Version and element placement</li>
+            <li>• Administrator-equivalent access, NotAction and NotResource</li>
+            <li>• Service-wide and write wildcards, scoped by resource</li>
+            <li>• Privilege escalation, including iam:PassRole paths</li>
+            <li>• Credential, secret and data-exfiltration actions</li>
+            <li>• Public, cross-account and broad resource-policy grants</li>
+            <li>• Role trust policies, including GitHub Actions OIDC</li>
+            <li>• Weak or bypassable Condition operators</li>
           </ul>
         </section>
 

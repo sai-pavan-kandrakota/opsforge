@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { analyzeTerraform, exampleTerraform } from "./ClientComponent";
-import { containsLikelySecret } from "@/app/lib/ai/redact";
+import { scanForSecrets } from "@/app/lib/ai/redact";
 
 const terraformWithoutTags = `
 resource "aws_vpc" "main" {
@@ -31,7 +31,7 @@ describe("analyzeTerraform (deterministic analyzer)", () => {
 
 describe("the bundled Terraform example and the AI redaction guard", () => {
   it("no longer trips the credential redaction guard - a first-time user clicking Explain with AI on the unmodified example should get an explanation, not a rejection", () => {
-    expect(containsLikelySecret(exampleTerraform)).toBe(false);
+    expect(scanForSecrets(exampleTerraform).status).toBe("clean");
   });
 
   it("still declares db_password as a sensitive variable, just without a hardcoded literal default", () => {

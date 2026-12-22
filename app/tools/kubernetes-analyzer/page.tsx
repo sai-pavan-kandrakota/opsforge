@@ -28,8 +28,10 @@ export default function Page() {
             Use this Kubernetes YAML analyzer to review manifests before deployment. It helps DevOps engineers,
             platform teams, and SREs spot risky security settings, weak pod defaults, missing probes, resource
             issues, and production-readiness gaps in a single static pass. Paste one or more YAML documents and
-            inspect the findings in the browser without sending data anywhere. The analysis is designed for faster
-            pre-deploy checks and team review, not live cluster assessment.
+            inspect the findings: the analysis itself runs locally in your browser. If you choose the optional
+            &quot;Explain with AI&quot; action on a finding, that finding and the resource it belongs to are sent to
+            an AI provider. The analysis is designed for faster pre-deploy checks and team review, not live
+            cluster assessment.
           </p>
         </div>
 

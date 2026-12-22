@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { validateExplainFindingRequest } from "@/app/tools/dockerfile-analyzer/explainTypes";
+import { findHardcodedSecrets } from "@/app/tools/dockerfile-analyzer/hardcodedSecrets";
 import { ExplainErrorResponse, ExplainFindingResponse } from "@/app/lib/ai/explainShared";
-import { containsLikelySecret } from "@/app/lib/ai/redact";
+import { scanRequestForSecrets } from "@/app/lib/ai/redact";
 import { checkRateLimit, getClientKey } from "@/app/lib/ai/rateLimit";
 import { AnalyzerIdentity, requestExplanation } from "@/app/lib/ai/provider";
 import { classifyCorrectedDockerfileSnippet } from "@/app/lib/ai/dockerfileSnippetValidation";
@@ -47,17 +48,9 @@ export async function POST(
     });
   }
 
-  const combinedText = `${body.finding.title} ${body.finding.description} ${
-    body.finding.recommendation ?? ""
-  } ${body.dockerfileText}`;
-
-  if (containsLikelySecret(combinedText)) {
-    return errorResponse(400, {
-      error: "invalid_request",
-      message: "Input appears to contain a credential-shaped value and was not sent to the AI provider.",
-    });
-  }
-
+  // Runs before the credential scan, which is the expensive step: rejected
+  // content counts too, so it cannot be used to repeat that scan for free.
+  //
   // Same limiter code as every AI explain route, keyed the same way - but
   // see app/lib/ai/rateLimit.ts for why that does not mean a verified
   // shared budget across routes on Vercel specifically. Treat this as an
@@ -66,6 +59,35 @@ export async function POST(
     return errorResponse(429, {
       error: "rate_limited",
       message: "Too many AI explanation requests. Try again in a few minutes.",
+    });
+  }
+
+  // Covers every caller-supplied string that would reach the provider, and whatever
+  // the analyzer itself reports as a hardcoded secret.
+  const secretScan = scanRequestForSecrets(
+    "dockerfile",
+    body.dockerfileText,
+    [
+      body.finding.title,
+      body.finding.description,
+      body.finding.recommendation,
+    ],
+    findHardcodedSecrets(body.dockerfileText, true)
+  );
+
+  if (secretScan.status === "secret_detected") {
+    return errorResponse(400, {
+      error: "invalid_request",
+      message: "Input appears to contain a credential-shaped value and was not sent to the AI provider.",
+    });
+  }
+
+  if (secretScan.status === "scan_incomplete") {
+    // Fail closed: content that could not be fully examined is not sent.
+    return errorResponse(400, {
+      error: "invalid_request",
+      message:
+        "Input could not be fully checked for credentials - it appears to contain an unterminated quote or heredoc. Fix the Dockerfile and try again.",
     });
   }
 

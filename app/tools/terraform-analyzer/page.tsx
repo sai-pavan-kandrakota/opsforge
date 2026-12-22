@@ -28,8 +28,8 @@ export default function Page() {
             Use this Terraform security analyzer to review infrastructure as code before it reaches AWS or shared
             environments. It helps platform teams, SREs, and DevOps engineers spot public exposure, wildcard IAM
             permissions, unencrypted resources, hardcoded secrets, missing tags, weak provider versions, and backend
-            gaps. The checks run entirely in the browser, so you can review a snippet quickly without a backend or
-            external service.
+            gaps. The checks run entirely in the browser. Only the optional &quot;Explain with AI&quot; action uses an
+            external service: it sends the finding and the Terraform you pasted to an AI provider.
           </p>
         </div>
 

@@ -3,6 +3,11 @@
 import { useMemo, useState } from "react";
 import * as yaml from "js-yaml";
 
+import AiExplainPanel, { ExplainUiState } from "@/app/components/AiExplainPanel";
+import { hashContentForKey } from "@/app/lib/ai/contentHashKey";
+import { isValidExplainFindingResult, toCanonicalSeverity } from "@/app/lib/ai/explainShared";
+import { ExplainFindingRequest } from "./explainTypes";
+import { findHardcodedSecrets, stripYamlComments } from "./hardcodedSecrets";
 
 type Severity = "PASS" | "WARNING" | "CRITICAL";
 
@@ -21,7 +26,7 @@ type WorkflowDocument = {
   env?: Record<string, unknown>;
 };
 
-const exampleWorkflow = `name: CI/CD Pipeline
+export const exampleWorkflow = `name: CI/CD Pipeline
 
 on:
   push:
@@ -120,59 +125,6 @@ function parseWorkflowYaml(yamlText: string): WorkflowDocument | null {
   }
 }
 
-// Returns `rawYaml` with `#` line comments removed, treating single- and
-// double-quoted string content as opaque so a `#` inside a quoted value
-// (e.g. a URL fragment) is never mistaken for a comment start. Scoped only
-// for use by the hardcoded-secret detection below - this does not affect
-// how the rest of analyzeGitHubActionsWorkflow parses or reads the workflow.
-function stripYamlComments(rawYaml: string): string {
-  let result = "";
-  let index = 0;
-
-  while (index < rawYaml.length) {
-    const char = rawYaml[index];
-
-    if (char === '"' || char === "'") {
-      const quote = char;
-      let end = index + 1;
-
-      while (end < rawYaml.length) {
-        if (quote === '"' && rawYaml[end] === "\\") {
-          end += 2;
-          continue;
-        }
-        if (rawYaml[end] === quote) {
-          if (quote === "'" && rawYaml[end + 1] === "'") {
-            end += 2;
-            continue;
-          }
-          end += 1;
-          break;
-        }
-        end += 1;
-      }
-
-      result += rawYaml.slice(index, end);
-      index = end;
-      continue;
-    }
-
-    if (char === "#") {
-      const newlineIndex = rawYaml.indexOf("\n", index);
-      if (newlineIndex === -1) {
-        break;
-      }
-      index = newlineIndex;
-      continue;
-    }
-
-    result += char;
-    index += 1;
-  }
-
-  return result;
-}
-
 // Normalizes a `permissions:` value into the { scope: level } object shape.
 // GitHub Actions also allows the string shorthand `write-all` / `read-all`
 // in addition to the per-scope object form; both are represented here as a
@@ -193,7 +145,7 @@ function normalizePermissions(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
-function analyzeGitHubActionsWorkflow(rawYaml: string): Finding[] {
+export function analyzeGitHubActionsWorkflow(rawYaml: string): Finding[] {
   rawYaml = rawYaml || "";
 
   const findings: Finding[] = [];
@@ -418,17 +370,10 @@ function analyzeGitHubActionsWorkflow(rawYaml: string): Finding[] {
     });
   }
 
-  const hardcodedSecretPattern =
-    /(?:password\s*[:=]\s*["'][^"']+["']|token\s*[:=]\s*["'][^"']+["']|secret\s*[:=]\s*["'][^"']+["']|\$\{\{\s*secrets\.[A-Z0-9_]+\s*\}\}|(?:AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN)\b\s*[:=][^\n]*|ghp_[A-Za-z0-9]+)/gi;
   const secretDetectionText = stripYamlComments(rawYaml);
-  const hardcodedSecretHits = (secretDetectionText.match(hardcodedSecretPattern) || []).filter(
-    (hit) =>
-      !/^\$\{\{\s*secrets\.[A-Z0-9_]+\s*\}\}$/i.test(hit) &&
-      !(/^(?:AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN)\b/i.test(hit) && /secrets\.[A-Z0-9_]+/i.test(hit))
-  );
   const suspiciousSecretInRun = /echo\s+["'].*(?:password|secret|token|key)=/i.test(secretDetectionText);
 
-  if (hardcodedSecretHits.length > 0) {
+  if (findHardcodedSecrets(rawYaml).length > 0) {
     findings.push({
       title: "Hardcoded credentials or secrets detected",
       severity: "CRITICAL",
@@ -790,7 +735,11 @@ export default function GitHubActionsAnalyzerPage() {
                 </div>
               ) : (
                 findings.map((finding, index) => (
-                  <FindingCard key={`${finding.title}-${index}`} finding={finding} />
+                  <FindingCard
+                    key={`${hashContentForKey(workflow)}-${finding.title}-${index}`}
+                    finding={finding}
+                    workflowYaml={workflow}
+                  />
                 ))
               )}
             </div>
@@ -853,7 +802,73 @@ function SummaryCard({
   );
 }
 
-function FindingCard({ finding }: { finding: Finding }) {
+function FindingCard({
+  finding,
+  workflowYaml,
+}: {
+  finding: Finding;
+  workflowYaml: string;
+}) {
+  const [explainState, setExplainState] = useState<ExplainUiState>({ status: "idle" });
+
+  async function explainFinding() {
+    setExplainState({ status: "loading" });
+
+    const canonicalSeverity = toCanonicalSeverity(finding.severity);
+    if (!canonicalSeverity) {
+      setExplainState({ status: "error", message: "Unrecognized finding severity." });
+      return;
+    }
+
+    const requestBody: ExplainFindingRequest = {
+      finding: {
+        title: finding.title,
+        severity: canonicalSeverity,
+        description: finding.description,
+        recommendation: finding.recommendation,
+      },
+      workflowYaml,
+    };
+
+    try {
+      const response = await fetch("/api/ai/explain-github-actions-finding", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(requestBody),
+      });
+
+      const payload = await response.json();
+
+      if (response.ok && payload && isValidExplainFindingResult(payload.result)) {
+        const correctedYamlStatus =
+          payload.correctedYamlStatus === "valid" || payload.correctedYamlStatus === "invalid"
+            ? payload.correctedYamlStatus
+            : "none";
+
+        setExplainState({
+          status: "done",
+          result: payload.result,
+          disclaimer: payload.disclaimer || "",
+          correctedYamlStatus,
+        });
+        return;
+      }
+
+      if (response.status === 503) {
+        setExplainState({ status: "unavailable" });
+        return;
+      }
+
+      setExplainState({
+        status: "error",
+        message:
+          typeof payload?.message === "string" ? payload.message : "The AI explanation request failed.",
+      });
+    } catch {
+      setExplainState({ status: "error", message: "Could not reach the AI explanation service." });
+    }
+  }
+
   const badgeClass =
     finding.severity === "PASS"
       ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-400"
@@ -885,6 +900,15 @@ function FindingCard({ finding }: { finding: Finding }) {
           </p>
         </div>
       )}
+
+      <AiExplainPanel
+        state={explainState}
+        snippetLabel="Suggested workflow YAML"
+        sentContent="the workflow you pasted"
+        onExplain={explainFinding}
+        onRetry={explainFinding}
+        onCollapse={() => setExplainState({ status: "idle" })}
+      />
     </div>
   );
 }

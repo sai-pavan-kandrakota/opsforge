@@ -28,7 +28,8 @@ export default function Page() {
             Use this Dockerfile security scanner to audit container build files before shipping images. It helps
             developers, platform engineers, and SREs review base image choices, root-user risk, package cleanup,
             secrets exposure, health checks, and basic build hygiene. The analysis runs in the browser and is
-            designed for fast local review rather than deep runtime or registry inspection.
+            designed for fast local review rather than deep runtime or registry inspection. The optional
+            &quot;Explain with AI&quot; action sends the finding and the Dockerfile you pasted to an AI provider.
           </p>
         </div>
 

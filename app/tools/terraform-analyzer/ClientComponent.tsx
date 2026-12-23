@@ -14,6 +14,7 @@ import {
   skipBlockComment,
   skipLineComment,
   skipStringLiteral,
+  stripComments,
 } from "./hardcodedSecrets";
 
 type Severity = "PASS" | "WARNING" | "CRITICAL";
@@ -411,6 +412,371 @@ function analyzeIamPolicy(terraformText: string): Finding[] {
         "Review the policy for least-privilege access and replace wildcard entries with more specific actions or resource scopes where possible.",
     });
   }
+
+  return findings;
+}
+
+// --- IAM trust policies ------------------------------------------------------
+//
+// Wildcard principals in role trust policies, with the same severities as the
+// AWS IAM Analyzer's IAM-TRUST-001 (any principal) and IAM-XACCT-002 (wildcard
+// inside a principal ARN). Only policies written inline are read: a
+// `jsonencode({...})` object or a heredoc in `aws_iam_role.assume_role_policy`,
+// and the `statement` blocks of `data "aws_iam_policy_document"`. References
+// (data sources, variables, locals, modules, file(), templatefile()) are not
+// resolved; a role that points at a policy document is covered by that
+// document's own finding. An unresolved expression used as a condition value
+// is kept as written, so it counts as a value that is neither "*" nor "true".
+
+// Copied from the AWS IAM Analyzer's PRINCIPAL_RESTRICTING_KEYS (lowercased):
+// a condition on any of these limits who can use the wildcard principal.
+const TRUST_PRINCIPAL_RESTRICTING_KEYS = [
+  "aws:principalorgid", "aws:principalorgpaths", "aws:principalaccount", "aws:principalarn", "aws:sourcevpce",
+  "aws:sourcevpc", "aws:sourcearn", "aws:sourceaccount", "aws:sourceorgid", "aws:sourceorgpaths", "aws:sourceip",
+  "aws:vpcsourceip", "aws:userid", "aws:username",
+];
+
+// Copied from the AWS IAM Analyzer's POSITIVE_OPERATORS (conditions.ts).
+const TRUST_POSITIVE_CONDITION_OPERATORS = [
+  "stringequals", "stringequalsignorecase", "stringlike", "arnequals", "arnlike", "ipaddress", "bool",
+  "numericequals", "numericlessthan", "numericlessthanequals", "dateequals", "datelessthan", "datelessthanequals",
+  "dategreaterthan", "dategreaterthanequals", "numericgreaterthan", "numericgreaterthanequals", "binaryequals",
+];
+
+type TrustStatementVerdict = { anyPrincipal: boolean; restricted: boolean; wildcardArns: string[] };
+
+// One top-level entry of a JSON object, an HCL object or an HCL block body:
+// `"Key": value`, `Key = value`, or a nested block `name {...}` (block: true).
+type PolicyEntry = { key: string; value: string; block: boolean };
+
+// The index where the value starting at `index` ends: a top-level `,`, a
+// closing bracket that it did not open, or (outside lists) a newline.
+// Text inside strings is skipped.
+function skipPolicyValue(text: string, index: number, stopAtNewline: boolean): number {
+  let depth = 0;
+  let position = index;
+  while (position < text.length) {
+    const char = text[position];
+    if (char === '"') {
+      position = skipStringLiteral(text, position);
+      continue;
+    }
+    if (char === "{" || char === "[" || char === "(") {
+      depth += 1;
+    } else if (char === "}" || char === "]" || char === ")") {
+      if (depth === 0) return position;
+      depth -= 1;
+    } else if (depth === 0 && (char === "," || (stopAtNewline && char === "\n"))) {
+      return position;
+    }
+    position += 1;
+  }
+  return position;
+}
+
+// The top-level entries of the `{...}` object or block body in `objectText`
+// (comments already removed). Keys are only read between entries, never from
+// inside strings or nested values. Stops at the first entry it cannot read.
+function policyObjectEntries(objectText: string): PolicyEntry[] {
+  const entries: PolicyEntry[] = [];
+  const end = objectText.lastIndexOf("}");
+  let index = objectText.indexOf("{") + 1;
+  if (index === 0 || end === -1) return entries;
+
+  while (index < end) {
+    if (/[\s,]/.test(objectText[index])) {
+      index += 1;
+      continue;
+    }
+
+    let key: string;
+    if (objectText[index] === '"') {
+      const close = skipStringLiteral(objectText, index);
+      key = objectText.slice(index + 1, close - 1);
+      index = close;
+    } else {
+      const bareKey = /[A-Za-z_][\w-]*/y;
+      bareKey.lastIndex = index;
+      const match = bareKey.exec(objectText);
+      if (!match) break;
+      key = match[0];
+      index += key.length;
+    }
+
+    // Spaces, then block labels (`dynamic "principals" {`), then `=`, `:` or `{`.
+    while (index < end && (objectText[index] === " " || objectText[index] === "\t" || objectText[index] === '"')) {
+      index = objectText[index] === '"' ? skipStringLiteral(objectText, index) : index + 1;
+    }
+
+    if (objectText[index] === "{") {
+      const block = extractBalancedBlock(objectText, index);
+      if (block === null) break;
+      entries.push({ key, value: block, block: true });
+      index += block.length;
+      continue;
+    }
+    if (objectText[index] !== "=" && objectText[index] !== ":") break;
+
+    index += 1;
+    while (index < end && /\s/.test(objectText[index])) index += 1;
+    const valueEnd = Math.min(skipPolicyValue(objectText, index, true), end);
+    if (valueEnd <= index) break;
+    entries.push({ key, value: objectText.slice(index, valueEnd).trim(), block: false });
+    index = valueEnd;
+  }
+  return entries;
+}
+
+// The first attribute entry named `key`, case ignored as the IAM Analyzer does.
+function policyAttribute(entries: PolicyEntry[], key: string): string | null {
+  const wanted = key.toLowerCase();
+  return entries.find((entry) => !entry.block && entry.key.toLowerCase() === wanted)?.value ?? null;
+}
+
+// The items of a `[...]` list value, or the value itself.
+function policyListItems(valueText: string): string[] {
+  if (!valueText.startsWith("[")) return [valueText];
+  const items: string[] = [];
+  const end = valueText.lastIndexOf("]");
+  let index = 1;
+  while (index < end) {
+    if (/[\s,]/.test(valueText[index])) {
+      index += 1;
+      continue;
+    }
+    const itemEnd = Math.min(skipPolicyValue(valueText, index, false), end);
+    if (itemEnd <= index) break;
+    items.push(valueText.slice(index, itemEnd).trim());
+    index = itemEnd;
+  }
+  return items;
+}
+
+// A value as text: a quoted string's contents, otherwise as written (numbers,
+// booleans, and unresolved Terraform expressions).
+function policyScalar(item: string): string {
+  return item.startsWith('"') ? item.slice(1, skipStringLiteral(item, 0) - 1) : item;
+}
+
+// Only the quoted string items of a value; expressions are not resolved.
+function policyStringLiterals(valueText: string): string[] {
+  return policyListItems(valueText).filter((item) => item.startsWith('"')).map(policyScalar);
+}
+
+// The AWS IAM Analyzer's isRestrictiveClause (with parseOperator), limited to
+// the principal-restricting keys: only a positive operator, without IfExists
+// or ForAllValues, with at least one value that is not "*", narrows the grant;
+// Bool must require true.
+function isRestrictiveTrustClause(operator: string, key: string, values: string[]): boolean {
+  if (!TRUST_PRINCIPAL_RESTRICTING_KEYS.includes(key.toLowerCase())) return false;
+
+  let baseOperator = operator.trim().toLowerCase();
+  let setOperator: string | null = null;
+  const colon = baseOperator.indexOf(":");
+  if (colon !== -1) {
+    const prefix = baseOperator.slice(0, colon);
+    if (prefix === "forallvalues" || prefix === "foranyvalue") setOperator = prefix;
+    baseOperator = baseOperator.slice(colon + 1);
+  }
+  const ifExists = baseOperator.endsWith("ifexists");
+  if (ifExists) baseOperator = baseOperator.slice(0, -"ifexists".length);
+
+  if (!TRUST_POSITIVE_CONDITION_OPERATORS.includes(baseOperator)) return false;
+  if (ifExists || setOperator === "forallvalues") return false;
+  if (values.length === 0) return false;
+  if (values.every((value) => value.trim() === "*")) return false;
+  if (baseOperator === "bool") return values.every((value) => value.toLowerCase() === "true");
+  return true;
+}
+
+// Whether a JSON or jsonencode `Condition` object (operator -> key -> values)
+// has a restrictive clause on a principal-restricting key.
+function hasRestrictingConditionKey(conditionText: string): boolean {
+  if (!conditionText.startsWith("{")) return false;
+  return policyObjectEntries(conditionText).some(
+    (operatorEntry) =>
+      operatorEntry.value.startsWith("{") &&
+      policyObjectEntries(operatorEntry.value).some((keyEntry) =>
+        isRestrictiveTrustClause(operatorEntry.key, keyEntry.key, policyListItems(keyEntry.value).map(policyScalar)),
+      ),
+  );
+}
+
+// A quoted Effect other than Allow: the statement does not grant anything.
+function isNonAllowEffect(effect: string | null): boolean {
+  return effect !== null && effect.startsWith('"') && policyScalar(effect).toLowerCase() !== "allow";
+}
+
+// One `{...}` statement of a JSON or jsonencode trust policy.
+function evaluateJsonTrustStatement(statement: string): TrustStatementVerdict | null {
+  const entries = policyObjectEntries(statement);
+  if (isNonAllowEffect(policyAttribute(entries, "Effect"))) return null;
+
+  const principal = policyAttribute(entries, "Principal");
+  if (principal === null) return null;
+
+  let awsValues: string[] = [];
+  if (principal.startsWith('"')) {
+    awsValues = [policyScalar(principal)];
+  } else if (principal.startsWith("{")) {
+    const aws = policyAttribute(policyObjectEntries(principal), "AWS");
+    awsValues = aws === null ? [] : policyStringLiterals(aws);
+  }
+
+  const condition = policyAttribute(entries, "Condition");
+  return {
+    anyPrincipal: awsValues.includes("*"),
+    restricted: condition !== null && hasRestrictingConditionKey(condition),
+    wildcardArns: awsValues.filter((value) => value !== "*" && value.includes("*")),
+  };
+}
+
+// The `{...}` statements of a JSON or jsonencode policy's top-level
+// `Statement`, which may be a list of objects or a single object.
+function getJsonPolicyStatements(policyText: string): string[] {
+  const statement = policyAttribute(policyObjectEntries(policyText), "Statement");
+  if (statement === null) return [];
+  return policyListItems(statement).filter((item) => item.startsWith("{"));
+}
+
+// The inline policy text of an aws_iam_role's assume_role_policy: the object
+// inside `jsonencode(...)`, or a heredoc body. Null for anything else.
+function getInlineAssumeRolePolicy(roleBlock: string): string | null {
+  const attribute = findAttributeMatch(roleBlock, /assume_role_policy\s*=\s*/iy);
+  if (!attribute) return null;
+
+  const value = roleBlock.slice(attribute.index + attribute[0].length);
+  const jsonencode = /^jsonencode\s*\(\s*\{/i.exec(value);
+  if (jsonencode) {
+    return extractBalancedBlock(value, jsonencode[0].length - 1);
+  }
+
+  HEREDOC_OPENER.lastIndex = 0;
+  const opener = HEREDOC_OPENER.exec(value);
+  if (opener) {
+    const end = skipHeredocBody(value, opener[0].length, opener[1]);
+    return end === null ? null : value.slice(opener[0].length, end);
+  }
+
+  return null;
+}
+
+// Whether an IAM action pattern covers sts:AssumeRole, the only action an AWS
+// principal uses to assume a role ("*", "sts:*", "sts:Assume*", ...).
+// sts:AssumeRoleWithWebIdentity and sts:AssumeRoleWithSAML need federated
+// principals, so they do not count.
+function coversAssumeRole(action: string): boolean {
+  const pattern = action.toLowerCase().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${pattern}$`).test("sts:assumerole");
+}
+
+// One `statement {...}` of an aws_iam_policy_document. Only a statement that
+// lets an AWS or "*" principal assume a role is a trust statement: it must
+// grant sts:AssumeRole and, like every trust policy, name no resources.
+function evaluatePolicyDocumentStatement(statement: string): TrustStatementVerdict | null {
+  const entries = policyObjectEntries(statement);
+  if (isNonAllowEffect(policyAttribute(entries, "effect"))) return null;
+  if (policyAttribute(entries, "resources") !== null || policyAttribute(entries, "not_resources") !== null) return null;
+
+  const actions = policyAttribute(entries, "actions");
+  if (actions === null || !policyStringLiterals(actions).some(coversAssumeRole)) return null;
+
+  let anyPrincipal = false;
+  const wildcardArns: string[] = [];
+  let restricted = false;
+
+  for (const entry of entries) {
+    if (!entry.block) continue;
+    const body = policyObjectEntries(entry.value);
+
+    if (entry.key === "principals") {
+      const typeValue = policyAttribute(body, "type");
+      const type = typeValue?.startsWith('"') ? policyScalar(typeValue) : "";
+      if (type !== "AWS" && type !== "*") continue;
+      const identifiers = policyAttribute(body, "identifiers");
+      const values = identifiers === null ? [] : policyStringLiterals(identifiers);
+      if (values.includes("*")) anyPrincipal = true;
+      if (type === "AWS") wildcardArns.push(...values.filter((value) => value !== "*" && value.includes("*")));
+    } else if (entry.key === "condition") {
+      const test = policyAttribute(body, "test");
+      const variable = policyAttribute(body, "variable");
+      const values = policyAttribute(body, "values");
+      if (
+        test !== null &&
+        variable !== null &&
+        isRestrictiveTrustClause(
+          policyScalar(test),
+          policyScalar(variable),
+          values === null ? [] : policyListItems(values).map(policyScalar),
+        )
+      ) {
+        restricted = true;
+      }
+    }
+  }
+
+  return { anyPrincipal, restricted, wildcardArns };
+}
+
+function trustPolicyFindings(reference: string, verdicts: TrustStatementVerdict[]): Finding[] {
+  const findings: Finding[] = [];
+  const open = verdicts.filter((verdict) => verdict.anyPrincipal);
+
+  if (open.length > 0) {
+    const unrestricted = open.some((verdict) => !verdict.restricted);
+    findings.push({
+      title: `IAM trust policy allows any AWS principal: ${reference}`,
+      severity: unrestricted ? "CRITICAL" : "WARNING",
+      category: "Security",
+      description: unrestricted
+        ? `${reference} trusts Principal "*" in an Allow statement with no condition limiting the caller's organization, account, ARN, network or source. Any principal in any AWS account that is allowed to call sts:AssumeRole can obtain this role's permissions.`
+        : `${reference} trusts Principal "*", limited by a condition on the caller's organization, account, ARN, network or source. Confirm the condition values restrict access as intended.`,
+      recommendation:
+        'Trust specific accounts or roles, or keep "*" only together with aws:PrincipalOrgID or aws:PrincipalArn conditions.',
+    });
+  }
+
+  const wildcardArns = Array.from(new Set(verdicts.flatMap((verdict) => verdict.wildcardArns)));
+  if (wildcardArns.length > 0) {
+    findings.push({
+      title: `IAM trust policy uses a wildcard inside a principal ARN: ${reference}`,
+      severity: "WARNING",
+      category: "Security",
+      description: `${reference} names ${wildcardArns.join(", ")}. AWS does not support partial wildcards in Principal; only "*" on its own is allowed, so the intended set of principals is unclear.`,
+      recommendation:
+        'Name the principals explicitly, or use Principal "*" together with an aws:PrincipalArn or aws:PrincipalOrgID condition.',
+    });
+  }
+
+  return findings;
+}
+
+function analyzeIamTrustPolicies(terraformText: string): Finding[] {
+  const findings: Finding[] = [];
+
+  for (const [name, roleBlock] of getResourceBlocksByName(terraformText, "aws_iam_role")) {
+    const policy = getInlineAssumeRolePolicy(roleBlock);
+    if (policy === null) continue;
+
+    const verdicts = getJsonPolicyStatements(stripComments(policy))
+      .map(evaluateJsonTrustStatement)
+      .filter((verdict): verdict is TrustStatementVerdict => verdict !== null);
+    findings.push(...trustPolicyFindings(`aws_iam_role.${name}`, verdicts));
+  }
+
+  scanBalancedBlocks(
+    terraformText,
+    /data\s+"aws_iam_policy_document"\s+"([^"]+)"\s*\{/iy,
+    (headerMatch, documentBlock) => {
+      const verdicts: TrustStatementVerdict[] = [];
+      for (const entry of policyObjectEntries(stripComments(documentBlock))) {
+        if (!entry.block || entry.key !== "statement") continue;
+        const verdict = evaluatePolicyDocumentStatement(entry.value);
+        if (verdict) verdicts.push(verdict);
+      }
+      findings.push(...trustPolicyFindings(`data.aws_iam_policy_document.${headerMatch[1]}`, verdicts));
+    },
+  );
 
   return findings;
 }
@@ -1969,6 +2335,7 @@ export function analyzeTerraform(terraformText: string): Finding[] {
   }
 
   findings.push(...analyzeIamPolicy(terraformText));
+  findings.push(...analyzeIamTrustPolicies(terraformText));
   findings.push(...analyzeSecurityGroups(terraformText));
   findings.push(...analyzeS3Buckets(terraformText));
   findings.push(...analyzeRds(terraformText));

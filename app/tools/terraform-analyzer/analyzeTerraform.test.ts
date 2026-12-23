@@ -502,6 +502,513 @@ resource "aws_security_group_rule" "out" {
   });
 });
 
+describe("IAM trust policy wildcard principals", () => {
+  const ANY = "IAM trust policy allows any AWS principal";
+  const ARN = "IAM trust policy uses a wildcard inside a principal ARN";
+
+  function trustFindings(terraformText: string) {
+    return analyzeTerraform(terraformText)
+      .filter((finding) => finding.title.startsWith("IAM trust policy"))
+      .map((finding) => `${finding.severity} ${finding.title}`);
+  }
+
+  function role(name: string, assumeRolePolicy: string): string {
+    return `
+resource "aws_iam_role" "${name}" {
+  name               = "${name}"
+  assume_role_policy = ${assumeRolePolicy}
+  tags = {
+    Name = "${name}"
+  }
+}
+`;
+  }
+
+  function jsonencodeTrust(principal: string, extra = "", effect = "Allow"): string {
+    return `jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "${effect}"
+      Action    = "sts:AssumeRole"
+      Principal = ${principal}${extra}
+    }]
+  })`;
+  }
+
+  function policyDocument(name: string, statementBody: string): string {
+    return `
+data "aws_iam_policy_document" "${name}" {
+  statement {
+${statementBody}
+  }
+}
+`;
+  }
+
+  describe("CRITICAL: any AWS principal with no restricting condition", () => {
+    it.each([
+      ['Principal = "*"', '"*"'],
+      ['Principal = { AWS = "*" }', '{ AWS = "*" }'],
+      ['Principal = { AWS = ["*"] } next to a specific account', '{ AWS = ["arn:aws:iam::111122223333:root", "*"] }'],
+    ])("jsonencode %s", (_label, principal) => {
+      expect(trustFindings(role("deploy", jsonencodeTrust(principal)))).toEqual([`CRITICAL ${ANY}: aws_iam_role.deploy`]);
+    });
+
+    it("heredoc JSON, attributed to each role by name", () => {
+      const terraformText =
+        role(
+          "public_string",
+          `<<EOF
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Principal":"*"}]}
+EOF`,
+        ) +
+        role(
+          "public_aws",
+          `<<-POLICY
+    {
+      "Statement": [
+        {"Effect": "Allow", "Action": "sts:AssumeRole", "Principal": {"AWS": "*"}}
+      ]
+    }
+    POLICY`,
+        ) +
+        role("private", jsonencodeTrust('{ Service = "ec2.amazonaws.com" }'));
+
+      expect(trustFindings(terraformText)).toEqual([
+        `CRITICAL ${ANY}: aws_iam_role.public_string`,
+        `CRITICAL ${ANY}: aws_iam_role.public_aws`,
+      ]);
+    });
+
+    it.each(["AWS", "*"])('aws_iam_policy_document principals with type = "%s", attributed to the document', (type) => {
+      const terraformText =
+        policyDocument(
+          "trust",
+          `    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "${type}"
+      identifiers = ["*"]
+    }`,
+        ) + role("deploy", "data.aws_iam_policy_document.trust.json");
+
+      expect(trustFindings(terraformText)).toEqual([`CRITICAL ${ANY}: data.aws_iam_policy_document.trust`]);
+    });
+
+    it("stays CRITICAL when only one of several open statements is restricted", () => {
+      const terraformText = role(
+        "mixed",
+        `jsonencode({
+    Statement = [
+      {
+        Effect    = "Allow"
+        Action    = "sts:AssumeRole"
+        Principal = { AWS = "*" }
+        Condition = { StringEquals = { "aws:PrincipalOrgID" = "o-abc123" } }
+      },
+      {
+        Effect    = "Allow"
+        Action    = "sts:AssumeRole"
+        Principal = "*"
+      }
+    ]
+  })`,
+      );
+
+      expect(trustFindings(terraformText)).toEqual([`CRITICAL ${ANY}: aws_iam_role.mixed`]);
+    });
+  });
+
+  describe("WARNING", () => {
+    it("any AWS principal limited by a restricting condition (jsonencode)", () => {
+      const terraformText = role(
+        "org",
+        jsonencodeTrust('{ AWS = "*" }', '\n      Condition = { StringEquals = { "aws:PrincipalOrgID" = "o-abc123" } }'),
+      );
+
+      expect(trustFindings(terraformText)).toEqual([`WARNING ${ANY}: aws_iam_role.org`]);
+    });
+
+    it("any AWS principal limited by a restricting condition block (aws_iam_policy_document)", () => {
+      const terraformText = policyDocument(
+        "org_trust",
+        `    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:PrincipalOrgID"
+      values   = ["o-abc123"]
+    }`,
+      );
+
+      expect(trustFindings(terraformText)).toEqual([`WARNING ${ANY}: data.aws_iam_policy_document.org_trust`]);
+    });
+
+    it("a condition on a key that does not restrict the caller does not lower the severity", () => {
+      const terraformText = role(
+        "mfa",
+        jsonencodeTrust('{ AWS = "*" }', '\n      Condition = { Bool = { "aws:MultiFactorAuthPresent" = "true" } }'),
+      );
+
+      expect(trustFindings(terraformText)).toEqual([`CRITICAL ${ANY}: aws_iam_role.mfa`]);
+    });
+
+    it("a wildcard inside a principal ARN, in jsonencode and in a policy document", () => {
+      const terraformText =
+        role("partial", jsonencodeTrust('{ AWS = "arn:aws:iam::*:root" }')) +
+        policyDocument(
+          "partial_doc",
+          `    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::111122223333:role/deploy-*"]
+    }`,
+        );
+
+      expect(trustFindings(terraformText)).toEqual([
+        `WARNING ${ARN}: aws_iam_role.partial`,
+        `WARNING ${ARN}: data.aws_iam_policy_document.partial_doc`,
+      ]);
+    });
+  });
+
+  describe("does not trigger", () => {
+    it.each([
+      ["Effect = Deny", role("deny", jsonencodeTrust('"*"', "", "Deny"))],
+      ["a service principal", role("ec2", jsonencodeTrust('{ Service = "ec2.amazonaws.com" }'))],
+      ["a specific AWS account", role("partner", jsonencodeTrust('{ AWS = "arn:aws:iam::111122223333:root" }'))],
+      [
+        "a Federated principal",
+        role(
+          "github",
+          `jsonencode({
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Principal = { Federated = "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com" }
+    }]
+  })`,
+        ),
+      ],
+      [
+        "a policy document statement with Deny",
+        policyDocument(
+          "deny_doc",
+          `    effect  = "Deny"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }`,
+        ),
+      ],
+      [
+        "a policy document that does not grant role assumption",
+        policyDocument(
+          "bucket_read",
+          `    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::site/*"]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }`,
+        ),
+      ],
+      [
+        "a wildcard principal that only appears in a comment",
+        role(
+          "commented_line",
+          `jsonencode({
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      # Principal = "*"
+      Principal = { Service = "lambda.amazonaws.com" }
+    }]
+  })`,
+        ),
+      ],
+      [
+        "an unresolved reference (not followed)",
+        role("by_var", "var.trust_policy") + role("by_file", 'file("${path.module}/trust.json")'),
+      ],
+    ])("%s", (_label, terraformText) => {
+      expect(trustFindings(terraformText)).toEqual([]);
+    });
+
+    it("a commented-out role block", () => {
+      const terraformText = `
+# resource "aws_iam_role" "old" {
+#   assume_role_policy = jsonencode({
+#     Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = "*" }]
+#   })
+# }
+
+/*
+resource "aws_iam_role" "older" {
+  assume_role_policy = jsonencode({
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { AWS = "*" } }]
+  })
+}
+*/
+`;
+
+      expect(trustFindings(terraformText)).toEqual([]);
+    });
+  });
+
+  describe("existing findings are unchanged", () => {
+    it("keeps the IAM wildcard action/resource finding and adds the trust finding separately", () => {
+      const terraformText =
+        `
+resource "aws_iam_policy" "admin" {
+  policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "*", Resource = "*" }] })
+}
+` + role("deploy", jsonencodeTrust('{ AWS = "*" }'));
+      const findings = analyzeTerraform(terraformText);
+
+      expect(findings.find((finding) => finding.title === "IAM policy grants wildcard action and wildcard resource")?.severity).toBe("CRITICAL");
+      expect(trustFindings(terraformText)).toEqual([`CRITICAL ${ANY}: aws_iam_role.deploy`]);
+    });
+
+    it("keeps the tagging result for aws_iam_role", () => {
+      const untagged = `
+resource "aws_iam_role" "untagged" {
+  assume_role_policy = ${jsonencodeTrust('"*"')}
+}
+`;
+      const tagged = role("tagged", jsonencodeTrust('"*"'));
+
+      expect(analyzeTerraform(untagged).find((finding) => finding.title === "AWS resources appear to be missing tags")?.severity).toBe("WARNING");
+      expect(analyzeTerraform(tagged).find((finding) => finding.title === "Resource tagging appears present")?.severity).toBe("PASS");
+    });
+  });
+  describe("condition clauses are judged like the IAM Analyzer's isRestrictiveClause", () => {
+    const condition = (clauses: string) => jsonencodeTrust('{ AWS = "*" }', `\n      Condition = ${clauses}`);
+
+    it.each([
+      ["StringLike with only wildcard values", '{ StringLike = { "aws:PrincipalOrgID" = ["*", "*"] } }'],
+      ["StringNotEquals", '{ StringNotEquals = { "aws:PrincipalOrgID" = "o-abc123" } }'],
+      ["StringEqualsIfExists", '{ StringEqualsIfExists = { "aws:SourceAccount" = "111122223333" } }'],
+      ["Null", '{ Null = { "aws:PrincipalOrgID" = "true" } }'],
+      ["a recognized key name only as a value", '{ StringEquals = { "aws:RequestedRegion" = "aws:SourceIp" } }'],
+      ["Bool with a false value", '{ Bool = { "aws:SourceVpce" = ["true", "false"] } }'],
+      ["a ForAllValues operator", '{ "ForAllValues:StringEquals" = { "aws:PrincipalOrgPaths" = ["o-abc123/r-root/*"] } }'],
+      ["no values", '{ StringEquals = { "aws:PrincipalOrgID" = [] } }'],
+    ])("CRITICAL: %s", (_label, clauses) => {
+      expect(trustFindings(role("open", condition(clauses)))).toEqual([`CRITICAL ${ANY}: aws_iam_role.open`]);
+    });
+
+    it.each([
+      ["StringEquals", '{ StringEquals = { "aws:PrincipalOrgID" = "o-abc123" } }'],
+      ["ArnLike with a list", '{ ArnLike = { "aws:PrincipalArn" = ["arn:aws:iam::111122223333:role/ci-*"] } }'],
+      ["a ForAnyValue operator", '{ "ForAnyValue:StringLike" = { "aws:PrincipalOrgPaths" = ["o-abc123/r-root/*"] } }'],
+      ["IpAddress", '{ IpAddress = { "aws:SourceIp" = "203.0.113.0/24" } }'],
+      ["Bool with only true values", '{ Bool = { "aws:SourceVpce" = true } }'],
+      ["an unresolved value, kept as written", '{ StringEquals = { "aws:PrincipalOrgID" = var.org_id } }'],
+      [
+        "one restrictive clause next to non-restrictive ones",
+        '{ StringNotEquals = { "aws:PrincipalOrgID" = "o-other" }, StringEquals = { "aws:PrincipalArn" = "arn:aws:iam::111122223333:role/ci" } }',
+      ],
+    ])("WARNING: %s", (_label, clauses) => {
+      expect(trustFindings(role("limited", condition(clauses)))).toEqual([`WARNING ${ANY}: aws_iam_role.limited`]);
+    });
+
+    it("non-restrictive clauses together do not lower the severity", () => {
+      const clauses =
+        '{ StringNotEquals = { "aws:PrincipalOrgID" = "o-other" }, StringEquals = { "aws:RequestedRegion" = "eu-west-1" } }';
+
+      expect(trustFindings(role("mixed", condition(clauses)))).toEqual([`CRITICAL ${ANY}: aws_iam_role.mixed`]);
+    });
+
+    it("a restrictive clause in one statement does not lower another statement", () => {
+      const terraformText = role(
+        "two",
+        `jsonencode({
+    Statement = [
+      {
+        Effect    = "Allow"
+        Action    = "sts:AssumeRole"
+        Principal = { AWS = "*" }
+        Condition = { StringEquals = { "aws:PrincipalOrgID" = "o-abc123" } }
+      },
+      {
+        Effect    = "Allow"
+        Action    = "sts:AssumeRole"
+        Principal = { AWS = "*" }
+        Condition = { StringNotEquals = { "aws:PrincipalOrgID" = "o-abc123" } }
+      }
+    ]
+  })`,
+      );
+
+      expect(trustFindings(terraformText)).toEqual([`CRITICAL ${ANY}: aws_iam_role.two`]);
+    });
+
+    const documentWithCondition = (test: string, variable: string, values: string) =>
+      policyDocument(
+        "doc",
+        `    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "${test}"
+      variable = "${variable}"
+      values   = ${values}
+    }`,
+      );
+
+    it.each([
+      ["StringLike with a wildcard value", "StringLike", "aws:PrincipalOrgID", '["*"]'],
+      ["StringNotEquals", "StringNotEquals", "aws:PrincipalOrgID", '["o-abc123"]'],
+      ["StringEqualsIfExists", "StringEqualsIfExists", "aws:SourceAccount", '["111122223333"]'],
+      ["Null", "Null", "aws:PrincipalOrgID", '["true"]'],
+      ["Bool with a false value", "Bool", "aws:SourceVpce", '["false"]'],
+      ["a ForAllValues operator", "ForAllValues:StringEquals", "aws:PrincipalOrgPaths", '["o-abc123/r-root/*"]'],
+      ["no values", "StringEquals", "aws:PrincipalOrgID", "[]"],
+    ])("policy document condition, CRITICAL: %s", (_label, test, variable, values) => {
+      expect(trustFindings(documentWithCondition(test, variable, values))).toEqual([
+        `CRITICAL ${ANY}: data.aws_iam_policy_document.doc`,
+      ]);
+    });
+
+    it.each([
+      ["StringEquals", "StringEquals", "aws:PrincipalOrgID", '["o-abc123"]'],
+      ["ArnLike", "ArnLike", "aws:PrincipalArn", '["arn:aws:iam::111122223333:role/ci-*"]'],
+    ])("policy document condition, WARNING: %s", (_label, test, variable, values) => {
+      expect(trustFindings(documentWithCondition(test, variable, values))).toEqual([
+        `WARNING ${ANY}: data.aws_iam_policy_document.doc`,
+      ]);
+    });
+  });
+
+  describe("statement keys are read only from the statement's own top level", () => {
+    it.each([
+      [
+        'a jsonencode Sid "Principal: any" before the real Principal',
+        `jsonencode({
+    Statement = [{
+      Sid       = "Principal: any"
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { AWS = "*" }
+    }]
+  })`,
+      ],
+      [
+        'a JSON Sid "Principal = any" before the real Principal',
+        `<<EOF
+{"Version":"2012-10-17","Statement":[{"Sid":"Principal = any","Effect":"Allow","Action":"sts:AssumeRole","Principal":{"AWS":"*"}}]}
+EOF`,
+      ],
+      [
+        "a Condition key ending in /Effect before the real Effect",
+        `jsonencode({
+    Statement = [{
+      Condition = { StringEquals = { "aws:RequestTag/Effect" = "Deny" } }
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { AWS = "*" }
+    }]
+  })`,
+      ],
+      [
+        "a Condition key ending in /Principal before the real Principal",
+        `jsonencode({
+    Statement = [{
+      Condition = { StringEquals = { "aws:PrincipalTag/Principal" = "team" } }
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { AWS = "*" }
+    }]
+  })`,
+      ],
+      [
+        "a Sid naming a restricting condition key",
+        `jsonencode({
+    Statement = [{
+      Sid       = "Condition: aws:PrincipalOrgID"
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { AWS = "*" }
+    }]
+  })`,
+      ],
+      [
+        "multi-line JSON with values on the next line",
+        `<<-EOT
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect":
+            "Allow",
+          "Action": "sts:AssumeRole",
+          "Principal":
+            { "AWS": [ "arn:aws:iam::111122223333:root", "*" ] }
+        }
+      ]
+    }
+  EOT`,
+      ],
+    ])("CRITICAL: %s", (_label, assumeRolePolicy) => {
+      expect(trustFindings(role("keys", assumeRolePolicy))).toEqual([`CRITICAL ${ANY}: aws_iam_role.keys`]);
+    });
+
+    it("a Principal named only inside a string does not trigger", () => {
+      const terraformText = role(
+        "service",
+        `jsonencode({
+    Statement = [{
+      Sid       = "Principal = { AWS = \\"*\\" }"
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+    }]
+  })`,
+      );
+
+      expect(trustFindings(terraformText)).toEqual([]);
+    });
+  });
+
+  describe("policy documents count only statements that let an AWS principal assume a role", () => {
+    const document = (actions: string, extra = "") =>
+      policyDocument(
+        "doc",
+        `    actions = ${actions}${extra}
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }`,
+      );
+
+    it.each([
+      ["sts:AssumeRole", '["sts:AssumeRole"]'],
+      ["sts:AssumeRole next to sts:TagSession", '["sts:AssumeRole", "sts:TagSession"]'],
+      ["sts:Assume*", '["sts:Assume*"]'],
+      ["sts:*", '["sts:*"]'],
+      ['"*" with no resources', '["*"]'],
+    ])("CRITICAL: %s", (_label, actions) => {
+      expect(trustFindings(document(actions))).toEqual([`CRITICAL ${ANY}: data.aws_iam_policy_document.doc`]);
+    });
+
+    it.each([
+      ["sts:AssumeRoleWithWebIdentity", '["sts:AssumeRoleWithWebIdentity"]', ""],
+      ["sts:AssumeRoleWithSAML", '["sts:AssumeRoleWithSAML"]', ""],
+      ["sts:AssumeRoleWith*", '["sts:AssumeRoleWith*"]', ""],
+      ["s3:GetObject", '["s3:GetObject"]', ""],
+      ['"*" on named resources (a resource policy)', '["*"]', '\n    resources = ["arn:aws:s3:::site/*"]'],
+    ])("no finding: %s", (_label, actions, extra) => {
+      expect(trustFindings(document(actions, extra))).toEqual([]);
+    });
+  });
+});
+
 describe("the bundled Terraform example and the AI redaction guard", () => {
   it("no longer trips the credential redaction guard - a first-time user clicking Explain with AI on the unmodified example should get an explanation, not a rejection", () => {
     expect(scanForSecrets(exampleTerraform).status).toBe("clean");

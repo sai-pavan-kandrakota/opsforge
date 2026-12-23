@@ -2257,9 +2257,23 @@ export function analyzeTerraform(terraformText: string): Finding[] {
     });
   }
 
-  const s3PublicAccessPattern =
-    /resource\s+"aws_s3_bucket"[\s\S]*?(?:acl\s*=\s*["'](?:public-read|public-read-write|authenticated-read)["']|policy\s*=\s*.*\*.*)/im;
-  if (s3PublicAccessPattern.test(terraformText)) {
+  // Each S3 resource block is checked on its own, with comments removed, so
+  // text in an unrelated resource, a string elsewhere or a comment cannot
+  // trigger it. As before, it only runs when an aws_s3_bucket is defined.
+  const s3PublicAclPattern = /acl\s*=\s*["'](?:public-read|public-read-write|authenticated-read)["']/i;
+  const s3PublicPolicyPattern = /policy\s*=\s*.*\*.*/i;
+  const hasS3Bucket = getResourceBlocks(terraformText, "aws_s3_bucket").length > 0;
+  const s3AclOrPolicyBlocks = ["aws_s3_bucket", "aws_s3_bucket_acl", "aws_s3_bucket_policy"].flatMap(
+    (resourceType) => getResourceBlocks(terraformText, resourceType).map(stripComments),
+  );
+  const s3ObjectBlocks = ["aws_s3_object", "aws_s3_bucket_object"].flatMap((resourceType) =>
+    getResourceBlocks(terraformText, resourceType).map(stripComments),
+  );
+  const hasS3PublicAccessStyleIssue =
+    hasS3Bucket &&
+    (s3AclOrPolicyBlocks.some((block) => s3PublicAclPattern.test(block) || s3PublicPolicyPattern.test(block)) ||
+      s3ObjectBlocks.some((block) => s3PublicAclPattern.test(block)));
+  if (hasS3PublicAccessStyleIssue) {
     findings.push({
       title: "S3 public access style issue",
       severity: "WARNING",

@@ -1009,6 +1009,222 @@ EOF`,
   });
 });
 
+describe("S3 public access style check stays inside S3 resource blocks", () => {
+  const STYLE = "S3 public access style issue";
+  const STYLE_PASS = "S3 access policy not obviously public";
+  const BUCKET = "S3 bucket appears publicly accessible or broadly shared";
+  const TRUST = "IAM trust policy allows any AWS principal";
+
+  // Severity and title of the style finding and the per-bucket finding only.
+  function s3Findings(terraformText: string) {
+    return analyzeTerraform(terraformText)
+      .filter((finding) => [STYLE, STYLE_PASS, BUCKET].includes(finding.title))
+      .map((finding) => `${finding.severity} ${finding.title}`);
+  }
+
+  const privateBucket = `
+resource "aws_s3_bucket" "private" {
+  bucket = "private-data"
+  tags = {
+    Owner = "platform"
+  }
+}
+`;
+
+  const serviceRoleOneLine = `
+resource "aws_iam_role" "ci" {
+  name               = "ci"
+  assume_role_policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" }, Resource = "*" }] })
+}
+`;
+
+  const wildcardTrustRole = `
+resource "aws_iam_role" "open" {
+  assume_role_policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = "*" }] })
+}
+`;
+
+  const bucketAcl = `
+resource "aws_s3_bucket_acl" "private" {
+  bucket = aws_s3_bucket.private.id
+  acl    = "public-read"
+}
+`;
+
+  describe("text outside S3 resources no longer triggers the style WARNING", () => {
+    it.each([
+      ["A1: a service-principal trust policy with Resource = \"*\" after a private bucket", privateBucket + serviceRoleOneLine],
+      ["A3: a wildcard trust policy before a private bucket", wildcardTrustRole + privateBucket],
+      [
+        "B1: an aws_iam_policy with a wildcard ARN",
+        privateBucket +
+          `
+resource "aws_iam_policy" "logs" {
+  policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "logs:PutLogEvents", Resource = "arn:aws:logs:*:*:*" }] })
+}
+`,
+      ],
+      [
+        "B2: an SQS queue policy",
+        privateBucket +
+          `
+resource "aws_sqs_queue_policy" "events" {
+  queue_url = "https://sqs.us-east-1.amazonaws.com/111122223333/events"
+  policy    = jsonencode({ Statement = [{ Effect = "Allow", Principal = { Service = "sns.amazonaws.com" }, Action = "sqs:SendMessage", Resource = "*" }] })
+}
+`,
+      ],
+      [
+        "B3: a security group description string",
+        privateBucket +
+          `
+resource "aws_security_group" "web" {
+  description = "policy = allow * from the load balancer only"
+}
+`,
+      ],
+      [
+        "B4: a variable default string",
+        privateBucket +
+          `
+variable "note" {
+  default = "bucket acl = 'public-read' is forbidden"
+}
+`,
+      ],
+      ["C1: a # comment", privateBucket + `# acl = "public-read"   (old setting, removed)\n`],
+      ["C2: a // comment", privateBucket + `// policy = "*" was rejected in review\n`],
+      [
+        "C3: a commented-out public bucket",
+        privateBucket +
+          `
+/*
+resource "aws_s3_bucket" "old" {
+  acl = "public-read"
+}
+*/
+`,
+      ],
+    ])("%s", (_label, terraformText) => {
+      expect(s3Findings(terraformText)).toEqual([`PASS ${STYLE_PASS}`]);
+    });
+
+    it("a comment inside the bucket block clears the style check (the per-bucket check, out of scope, still reads it)", () => {
+      const terraformText = `
+resource "aws_s3_bucket" "private" {
+  bucket = "private-data"
+  # acl = "public-read"
+  // policy = "*"
+}
+`;
+
+      expect(s3Findings(terraformText)).toEqual([`PASS ${STYLE_PASS}`, `WARNING ${BUCKET}`]);
+    });
+
+    it("C4: a commented-out bucket header does not enable the check", () => {
+      const terraformText = `
+# resource "aws_s3_bucket" "x" {}
+resource "aws_iam_policy" "logs" {
+  policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "logs:*", Resource = "*" }] })
+}
+`;
+
+      expect(s3Findings(terraformText)).toEqual([`PASS ${STYLE_PASS}`]);
+    });
+
+    it("A2: a wildcard trust policy keeps its IAM trust CRITICAL without an S3 style WARNING", () => {
+      const terraformText = privateBucket + wildcardTrustRole;
+      const trust = analyzeTerraform(terraformText)
+        .filter((finding) => finding.title.startsWith(TRUST))
+        .map((finding) => `${finding.severity} ${finding.title}`);
+
+      expect(s3Findings(terraformText)).toEqual([`PASS ${STYLE_PASS}`]);
+      expect(trust).toEqual([`CRITICAL ${TRUST}: aws_iam_role.open`]);
+    });
+  });
+
+  describe("public ACLs and policies in S3 resources are still reported", () => {
+    it.each([
+      ["N1: aws_s3_bucket_acl after the bucket", privateBucket + bucketAcl],
+      ["N2: aws_s3_bucket_acl before the bucket", bucketAcl + privateBucket],
+      [
+        "N3: a one-line aws_s3_bucket_policy with Principal \"*\"",
+        privateBucket +
+          `
+resource "aws_s3_bucket_policy" "private" {
+  bucket = aws_s3_bucket.private.id
+  policy = jsonencode({ Statement = [{ Effect = "Allow", Principal = "*", Action = "s3:GetObject", Resource = "arn:aws:s3:::private-data/*" }] })
+}
+`,
+      ],
+      [
+        "B5: aws_s3_object with a public ACL",
+        privateBucket +
+          `
+resource "aws_s3_object" "index" {
+  bucket = aws_s3_bucket.private.id
+  key    = "index.html"
+  acl    = "public-read"
+}
+`,
+      ],
+      [
+        "B5: aws_s3_bucket_object with a public ACL",
+        privateBucket +
+          `
+resource "aws_s3_bucket_object" "index" {
+  bucket = aws_s3_bucket.private.id
+  key    = "index.html"
+  acl    = "public-read-write"
+}
+`,
+      ],
+    ])("%s", (_label, terraformText) => {
+      expect(s3Findings(terraformText)).toEqual([`WARNING ${STYLE}`]);
+    });
+
+    it("P2: an inline public ACL on the bucket", () => {
+      const terraformText = `
+resource "aws_s3_bucket" "public" {
+  bucket = "public-site"
+  acl    = "public-read"
+}
+`;
+
+      expect(s3Findings(terraformText)).toEqual([`WARNING ${STYLE}`, `WARNING ${BUCKET}`]);
+    });
+
+    it("P1 (out of scope, P1-5): the loose policy heuristic still flags a specific account on object ARNs", () => {
+      const terraformText = `
+resource "aws_s3_bucket" "shared" {
+  bucket = "shared"
+  policy = jsonencode({ Statement = [{ Effect = "Allow", Principal = { AWS = "arn:aws:iam::111122223333:root" }, Action = "s3:GetObject", Resource = "arn:aws:s3:::shared/*" }] })
+}
+`;
+
+      expect(s3Findings(terraformText)).toEqual([`WARNING ${STYLE}`, `WARNING ${BUCKET}`]);
+    });
+
+    it("the bundled example keeps its style WARNING and per-bucket WARNING", () => {
+      expect(s3Findings(exampleTerraform)).toEqual([`WARNING ${STYLE}`, `WARNING ${BUCKET}`]);
+    });
+  });
+
+  describe("unchanged behavior", () => {
+    it("A4: the PASS is still reported when no S3 bucket is defined", () => {
+      expect(s3Findings(wildcardTrustRole)).toEqual([`PASS ${STYLE_PASS}`]);
+    });
+
+    it("an S3 public ACL resource without any aws_s3_bucket does not run the check", () => {
+      expect(s3Findings(bucketAcl)).toEqual([`PASS ${STYLE_PASS}`]);
+    });
+
+    it("a private bucket on its own", () => {
+      expect(s3Findings(privateBucket)).toEqual([`PASS ${STYLE_PASS}`]);
+    });
+  });
+});
+
 describe("the bundled Terraform example and the AI redaction guard", () => {
   it("no longer trips the credential redaction guard - a first-time user clicking Explain with AI on the unmodified example should get an explanation, not a rejection", () => {
     expect(scanForSecrets(exampleTerraform).status).toBe("clean");

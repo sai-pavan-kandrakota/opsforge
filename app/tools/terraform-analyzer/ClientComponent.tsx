@@ -308,6 +308,27 @@ function isEgressContext(terraformText: string, openIndex: number, block: string
   return /egress\s*$/i.test(headerWindow) || /type\s*=\s*["']egress["']/i.test(block);
 }
 
+// Stricter variant used to drop matches from the whole-file public exposure
+// check: an `egress { ... }` block, the `content` of a `dynamic "egress"`
+// block, or a block whose own top-level `type` attribute is "egress". The
+// attribute is read with the string-aware entry parser, so text such as
+// `description = "not type = 'egress'"` cannot hide a real ingress rule.
+function isOutboundRuleBlock(terraformText: string, openIndex: number, block: string): boolean {
+  const headerBefore = (index: number) => terraformText.slice(Math.max(0, index - 40), index);
+
+  if (/egress\s*$/i.test(headerBefore(openIndex))) {
+    return true;
+  }
+  if (/content\s*$/i.test(headerBefore(openIndex))) {
+    const parent = findEnclosingBlockAt(terraformText, openIndex);
+    if (parent && /dynamic\s+"egress"\s*$/i.test(headerBefore(parent.openIndex))) {
+      return true;
+    }
+  }
+  const type = policyAttribute(policyObjectEntries(stripComments(block)), "type");
+  return type !== null && type.startsWith('"') && policyScalar(type).toLowerCase() === "egress";
+}
+
 function analyzeIamPolicy(terraformText: string): Finding[] {
   const policyResourceTypes = [
     "aws_iam_policy",
@@ -2156,11 +2177,18 @@ export function analyzeTerraform(terraformText: string): Finding[] {
   // The single-CIDR `cidr_ipv4` / `cidr_ipv6` forms only count inside the
   // standalone ingress resource, and nothing inside the standalone egress
   // resource counts: both are told apart by their full resource type name.
-  const publicExposureMatches = Array.from(terraformText.matchAll(publicExposurePattern)).filter((match) => {
+  // Outbound rules never count either: an `egress { ... }` block, a
+  // `dynamic "egress"` block's `content`, or a rule with `type = "egress"`.
+  // Matching runs on the text with comments blanked out (same length, same
+  // offsets), so a commented-out CIDR is not counted.
+  const publicExposureMatches = Array.from(stripComments(terraformText).matchAll(publicExposurePattern)).filter((match) => {
     const enclosing = findEnclosingBlockAt(terraformText, match.index ?? 0);
     const resourceType = enclosing ? getResourceTypeAt(terraformText, enclosing.openIndex) : null;
 
     if (resourceType === STANDALONE_EGRESS_RULE) {
+      return false;
+    }
+    if (enclosing && isOutboundRuleBlock(terraformText, enclosing.openIndex, enclosing.block)) {
       return false;
     }
     if (/^cidr_ipv[46]/i.test(match[0])) {

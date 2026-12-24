@@ -485,7 +485,7 @@ resource "aws_security_group_rule" "ssh" {
       expect(found).not.toContain(PER_GROUP_PASS);
     });
 
-    it("aws_security_group_rule public egress keeps its existing WARNING", () => {
+    it("aws_security_group_rule public egress is not public exposure", () => {
       const terraformText = `
 resource "aws_security_group_rule" "out" {
   type              = "egress"
@@ -497,7 +497,202 @@ resource "aws_security_group_rule" "out" {
 }
 `;
 
+      expect(severityOf(terraformText, WHOLE_FILE_PASS)).toBe("PASS");
+      expect(titles(terraformText)).not.toContain(WHOLE_FILE);
+    });
+  });
+
+  describe("public egress and commented-out CIDRs are not public exposure", () => {
+    function group(blocks: string): string {
+      return `
+resource "aws_security_group" "app" {
+  name   = "app"
+  vpc_id = "vpc-123"
+${blocks}
+}
+`;
+    }
+
+    function rule(name: string, port: number, cidrs = '["0.0.0.0/0"]', type = "ingress"): string {
+      return `  ${type} {
+    from_port   = ${port}
+    to_port     = ${port}
+    protocol    = "tcp"
+    cidr_blocks = ${cidrs}
+  }
+`.replace("tcp", name === "all" ? "-1" : "tcp");
+    }
+
+    const defaultEgress = `  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+`;
+
+    const networkFindings = (terraformText: string) =>
+      analyzeTerraform(terraformText)
+        .filter((finding) => finding.category === "Networking")
+        .map((finding) => `${finding.severity} ${finding.title}`);
+
+    it.each([
+      ["private ingress with the default egress rule", group(rule("https", 443, '["10.0.0.0/8"]') + defaultEgress)],
+      ["an egress-only security group", group(defaultEgress)],
+      [
+        "egress to ::/0",
+        group(`  egress {
+    from_port        = 0
+    to_port          = 0
+    protocol         = "-1"
+    cidr_blocks      = ["0.0.0.0/0"]
+    ipv6_cidr_blocks = ["::/0"]
+  }
+`),
+      ],
+      ["egress on port 443 only", group(rule("https", 443, '["0.0.0.0/0"]', "egress"))],
+      [
+        "a dynamic egress block",
+        group(`  dynamic "egress" {
+    for_each = [443]
+    content {
+      from_port   = egress.value
+      to_port     = egress.value
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+  }
+`),
+      ],
+    ])("%s gives PASS", (_label, terraformText) => {
+      expect(networkFindings(terraformText)).toEqual([`PASS ${WHOLE_FILE_PASS}`, `PASS ${PER_GROUP_PASS}`]);
+    });
+
+    it.each([
+      ["#", '    # cidr_blocks = ["0.0.0.0/0"]\n'],
+      ["//", '    // cidr_blocks = ["0.0.0.0/0"]\n'],
+      ["/* */", '    /* cidr_blocks = ["0.0.0.0/0"] */\n'],
+    ])("a %s commented-out public CIDR in private ingress clears the whole-file check (the per-group check, out of scope, still reads it)", (_label, comment) => {
+      const terraformText = group(`  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+${comment}    cidr_blocks = ["10.0.0.0/8"]
+  }
+`);
+
+      expect(networkFindings(terraformText)).toEqual([`PASS ${WHOLE_FILE_PASS}`, `CRITICAL ${PER_GROUP_CRITICAL}`]);
+    });
+
+    it("a commented-out public rule resource gives PASS", () => {
+      const terraformText = `
+/*
+resource "aws_security_group_rule" "ssh" {
+  type              = "ingress"
+  from_port         = 22
+  to_port           = 22
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = "sg-1"
+}
+*/
+`;
+
+      expect(severityOf(terraformText, WHOLE_FILE_PASS)).toBe("PASS");
+      expect(titles(terraformText)).not.toContain(WHOLE_FILE);
+    });
+
+    it("public 443 ingress next to egress stays WARNING", () => {
+      expect(networkFindings(group(rule("https", 443) + defaultEgress))).toEqual([
+        `WARNING ${WHOLE_FILE}`,
+        `WARNING ${PER_GROUP_WARNING}`,
+      ]);
+    });
+
+    it.each([22, 3389])("public %i ingress next to egress stays CRITICAL", (port) => {
+      expect(networkFindings(group(rule("admin", port) + defaultEgress))).toEqual([
+        `CRITICAL ${WHOLE_FILE}`,
+        `CRITICAL ${PER_GROUP_CRITICAL}`,
+      ]);
+    });
+
+    it("legacy aws_security_group_rule ingress to 0.0.0.0/0 stays WARNING", () => {
+      const terraformText = `
+resource "aws_security_group_rule" "https" {
+  type              = "ingress"
+  from_port         = 443
+  to_port           = 443
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = "sg-1"
+}
+`;
+
       expect(severityOf(terraformText, WHOLE_FILE)).toBe("WARNING");
+    });
+
+    it("aws_vpc_security_group_ingress_rule on 22 next to an egress rule stays CRITICAL", () => {
+      const terraformText =
+        standaloneRule("ingress", `  cidr_ipv4   = "0.0.0.0/0"\n  from_port   = 22\n  to_port     = 22\n  ip_protocol = "tcp"`) +
+        group(defaultEgress).replace('resource "aws_security_group" "app"', 'resource "aws_security_group" "other"');
+
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+      expect(severityOf(terraformText, PER_GROUP_CRITICAL)).toBe("CRITICAL");
+    });
+
+    it("a commented-out public CIDR does not hide a real one in the same file", () => {
+      const terraformText = group(`  # cidr_blocks = ["0.0.0.0/0"]\n` + rule("admin", 22) + defaultEgress);
+
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("CRITICAL");
+    });
+
+    it("a legacy public SSH ingress rule whose description mentions type = 'egress' stays reported", () => {
+      const terraformText = `
+resource "aws_security_group_rule" "ssh" {
+  type              = "ingress"
+  description       = "not type = 'egress'; inbound admin"
+  from_port         = 22
+  to_port           = 22
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = "sg-1"
+}
+`;
+
+      // WARNING, as on origin/main: the severity step is unchanged in this fix.
+      expect(severityOf(terraformText, WHOLE_FILE)).toBe("WARNING");
+      expect(titles(terraformText)).not.toContain(WHOLE_FILE_PASS);
+    });
+
+    it("a public dynamic ingress block on port 22 stays CRITICAL", () => {
+      const terraformText = group(`  dynamic "ingress" {
+    for_each = [1]
+    content {
+      from_port   = 22
+      to_port     = 22
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+  }
+`);
+
+      expect(networkFindings(terraformText)).toEqual([`CRITICAL ${WHOLE_FILE}`, `CRITICAL ${PER_GROUP_CRITICAL}`]);
+    });
+
+    it("public IPv6 ingress on port 22 stays CRITICAL", () => {
+      const terraformText = group(`  ingress {
+    from_port        = 22
+    to_port          = 22
+    protocol         = "tcp"
+    ipv6_cidr_blocks = ["::/0"]
+  }
+`);
+
+      expect(networkFindings(terraformText)).toEqual([`CRITICAL ${WHOLE_FILE}`, `CRITICAL ${PER_GROUP_CRITICAL}`]);
+    });
+
+    it("the bundled example keeps its WARNING and per-group WARNING", () => {
+      expect(networkFindings(exampleTerraform)).toEqual([`WARNING ${WHOLE_FILE}`, `WARNING ${PER_GROUP_WARNING}`]);
     });
   });
 });

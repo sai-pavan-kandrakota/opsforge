@@ -2236,20 +2236,35 @@ export function analyzeTerraform(terraformText: string): Finding[] {
     });
   }
 
+  // Every resource block of each type is checked on its own, with comments
+  // removed; a type has an issue when any of its blocks lacks the setting.
+  // An S3 bucket also counts as encrypted when a separate
+  // aws_s3_bucket_server_side_encryption_configuration references it, the
+  // same rule analyzeS3Buckets uses. Types that are absent are skipped.
+  // Comments are removed from the SSE blocks too, so a commented-out
+  // `bucket = aws_s3_bucket.<name>.id` reference does not count.
+  const bucketsWithSeparateSse = getBucketsWithSeparateEncryption(
+    new Map(
+      Array.from(
+        getResourceBlocksByName(terraformText, "aws_s3_bucket_server_side_encryption_configuration"),
+        ([name, block]) => [name, stripComments(block)] as [string, string],
+      ),
+    ),
+  );
   const encryptionChecks = [
     {
       label: "Database encryption",
-      pattern: /resource\s+"aws_db_instance"\s+"[^"]+"[\s\S]*?\}/im,
+      resourceType: "aws_db_instance",
       required: /storage_encrypted\s*=\s*true/i,
     },
     {
       label: "EBS encryption",
-      pattern: /resource\s+"aws_ebs_volume"\s+"[^"]+"[\s\S]*?\}/im,
+      resourceType: "aws_ebs_volume",
       required: /encrypted\s*=\s*true/i,
     },
     {
       label: "S3 encryption",
-      pattern: /resource\s+"aws_s3_bucket"\s+"[^"]+"[\s\S]*?\}/im,
+      resourceType: "aws_s3_bucket",
       required:
         /server_side_encryption_configuration|bucket_key_enabled|kms_master_key_id/i,
     },
@@ -2257,10 +2272,14 @@ export function analyzeTerraform(terraformText: string): Finding[] {
 
   let encryptionIssueCount = 0;
   for (const check of encryptionChecks) {
-    const blocks = terraformText.match(check.pattern) || [];
+    const blocks = Array.from(getResourceBlocksByName(terraformText, check.resourceType));
     if (blocks.length === 0) continue;
-    const blockText = blocks.join("\n");
-    if (!check.required.test(blockText)) {
+    const hasUnencryptedBlock = blocks.some(
+      ([name, block]) =>
+        !check.required.test(stripComments(block)) &&
+        !(check.resourceType === "aws_s3_bucket" && bucketsWithSeparateSse.has(name)),
+    );
+    if (hasUnencryptedBlock) {
       encryptionIssueCount += 1;
     }
   }

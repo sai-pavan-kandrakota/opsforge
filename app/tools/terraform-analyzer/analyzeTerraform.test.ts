@@ -1420,6 +1420,146 @@ resource "aws_s3_bucket" "shared" {
   });
 });
 
+describe("whole-file encryption check reads every resource block", () => {
+  const WHOLE = "Encryption safeguards may be missing";
+  const WHOLE_PASS = "Encryption requirements appear covered";
+  const S3 = "S3 encryption may be missing";
+  const RDS = "RDS encryption is not explicitly enabled";
+
+  function encryptionFindings(terraformText: string) {
+    return analyzeTerraform(terraformText)
+      .filter((finding) => [WHOLE, WHOLE_PASS, S3, RDS].includes(finding.title))
+      .map((finding) => `${finding.severity} ${finding.title}`);
+  }
+
+  const bucket = (name: string, body = "") => `
+resource "aws_s3_bucket" "${name}" {
+  bucket = "${name}"
+${body}}
+`;
+
+  const separateSse = (name: string, reference = "id") => `
+resource "aws_s3_bucket_server_side_encryption_configuration" "${name}" {
+  bucket = aws_s3_bucket.${name}.${reference}
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "aws:kms"
+    }
+  }
+}
+`;
+
+  const inlineSse = `  server_side_encryption_configuration {
+    rule {
+      apply_server_side_encryption_by_default {
+        sse_algorithm = "AES256"
+      }
+    }
+  }
+`;
+
+  const db = (name: string, body: string) => `
+resource "aws_db_instance" "${name}" {
+  identifier = "${name}"
+${body}}
+`;
+
+  const ebs = (name: string, body: string) => `
+resource "aws_ebs_volume" "${name}" {
+  availability_zone = "us-east-1a"
+  size              = 10
+${body}}
+`;
+
+  describe("encrypted resources give PASS", () => {
+    it.each([
+      ["an S3 bucket with a separate SSE resource", bucket("logs") + separateSse("logs")],
+      ["S3 tags before inline SSE", bucket("logs", `  tags = { Owner = "platform" }\n` + inlineSse)],
+      ["RDS tags before storage_encrypted = true", db("main", `  tags = { Owner = "platform" }\n  storage_encrypted = true\n`)],
+      ["EBS tags before encrypted = true", ebs("data", `  tags = { Name = "data" }\n  encrypted = true\n`)],
+      [
+        "a fully encrypted mixed configuration",
+        bucket("logs") + separateSse("logs") + db("main", "  storage_encrypted = true\n") + ebs("data", "  encrypted = true\n"),
+      ],
+      [
+        "a commented-out EBS header next to an encrypted EBS",
+        `# resource "aws_ebs_volume" "old" {}\n` + ebs("data", "  encrypted = true\n"),
+      ],
+    ])("%s", (_label, terraformText) => {
+      expect(encryptionFindings(terraformText)).toEqual([`PASS ${WHOLE_PASS}`]);
+    });
+  });
+
+  describe("any unencrypted resource gives WARNING", () => {
+    it("two EBS volumes, only the first encrypted", () => {
+      expect(encryptionFindings(ebs("a", "  encrypted = true\n") + ebs("b", ""))).toEqual([`WARNING ${WHOLE}`]);
+    });
+
+    it("two EBS volumes, only the second encrypted", () => {
+      expect(encryptionFindings(ebs("a", "") + ebs("b", "  encrypted = true\n"))).toEqual([`WARNING ${WHOLE}`]);
+    });
+
+    it("two S3 buckets, the second unencrypted, agrees with the per-bucket check", () => {
+      expect(encryptionFindings(bucket("a", inlineSse) + bucket("b"))).toEqual([`WARNING ${WHOLE}`, `WARNING ${S3}`]);
+    });
+
+    it("two RDS instances, the second unencrypted, agrees with the per-instance check", () => {
+      expect(encryptionFindings(db("a", "  storage_encrypted = true\n") + db("b", ""))).toEqual([
+        `WARNING ${WHOLE}`,
+        `WARNING ${RDS}`,
+      ]);
+    });
+
+    it("a separate SSE resource whose only bucket reference is commented out does not count", () => {
+      const terraformText = `
+resource "aws_s3_bucket" "a" {
+  bucket = "a"
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "x" {
+  # bucket = aws_s3_bucket.a.id
+  bucket = "literal-name"
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+`;
+
+      // The per-bucket check (out of scope) still reads the comment, so only
+      // the whole-file finding reports it.
+      expect(encryptionFindings(terraformText)).toEqual([`WARNING ${WHOLE}`]);
+    });
+
+    it("an EBS volume whose encrypted = true is only in a comment", () => {
+      expect(encryptionFindings(ebs("data", "  # encrypted = true\n"))).toEqual([`WARNING ${WHOLE}`]);
+    });
+
+    it("an RDS instance whose storage_encrypted = true is only in a comment (the per-instance check, out of scope, still reads it)", () => {
+      expect(encryptionFindings(db("main", "  # storage_encrypted = true\n"))).toEqual([`WARNING ${WHOLE}`]);
+    });
+  });
+
+  describe("unchanged results", () => {
+    it.each([
+      ["an unencrypted S3 bucket", bucket("logs"), [`WARNING ${WHOLE}`, `WARNING ${S3}`]],
+      ["an unencrypted RDS instance", db("main", '  engine = "postgres"\n'), [`WARNING ${WHOLE}`, `WARNING ${RDS}`]],
+      ["an unencrypted EBS volume", ebs("data", ""), [`WARNING ${WHOLE}`]],
+      ["RDS with storage_encrypted = false", db("main", "  storage_encrypted = false\n"), [`WARNING ${WHOLE}`, `WARNING ${RDS}`]],
+      ["inline SSE before tags", bucket("logs", inlineSse + `  tags = { Owner = "platform" }\n`), [`PASS ${WHOLE_PASS}`]],
+      ["no encryptable resources", `resource "aws_vpc" "main" {\n  cidr_block = "10.0.0.0/16"\n}\n`, [`PASS ${WHOLE_PASS}`]],
+      [
+        "a separate SSE resource referencing .bucket (known gap, same as the per-bucket check)",
+        bucket("logs") + separateSse("logs", "bucket"),
+        [`WARNING ${WHOLE}`, `WARNING ${S3}`],
+      ],
+      ["the bundled example", exampleTerraform, [`WARNING ${WHOLE}`, `WARNING ${S3}`]],
+    ])("%s", (_label, terraformText, expected) => {
+      expect(encryptionFindings(terraformText)).toEqual(expected);
+    });
+  });
+});
+
 describe("the bundled Terraform example and the AI redaction guard", () => {
   it("no longer trips the credential redaction guard - a first-time user clicking Explain with AI on the unmodified example should get an explanation, not a rejection", () => {
     expect(scanForSecrets(exampleTerraform).status).toBe("clean");
